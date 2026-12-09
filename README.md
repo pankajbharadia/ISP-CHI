@@ -68,4 +68,4 @@ pdflatex isp_chi_tsp_paper.tex
 ## Author & Citation
 
 * **Author:** Pankaj Bharadia (`pankajbharadia@gmail.com`)
-* **Manuscript:** *Incremental Strict-Projection Convex Hull Insertion with Global Min-Detour Selection and Full Or-Opt Refinement for the Euclidean Travelling Salesperson Problem* (`isp_chi_etsp.tex`)
+* **Manuscript:** *Incremental Strict-Projection Convex Hull Insertion with Global Min-Detour Selection and Full Or-Opt Refinement for the Euclidean Travelling Salesperson Problem* (`isp_chi_tsp_paper.tex`)
