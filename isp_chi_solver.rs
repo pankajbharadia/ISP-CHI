@@ -6,6 +6,32 @@ const TOL: f64 = 1e-7;
 
 pub type Point = (f64, f64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistanceMetric {
+    /// Official TSPLIB EUC_2D rounded integer edge weight: floor(sqrt(dx^2 + dy^2) + 0.5)
+    TsplibEuc2d,
+    /// Continuous floating-point Euclidean distance
+    EuclideanFloat,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SearchConfig {
+    /// Some(15) for V5-F, Some(30) for V5-M, None for V5-X (all vertices)
+    pub candidate_k: Option<usize>,
+    pub max_segment_len: usize,
+    pub metric: DistanceMetric,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            candidate_k: Some(15),
+            max_segment_len: 3,
+            metric: DistanceMetric::TsplibEuc2d,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IspChiResult {
     pub route: Vec<Point>,
@@ -21,26 +47,32 @@ pub struct IspChiResult {
 }
 
 #[inline]
-fn euclidean_dist(a: Point, b: Point) -> f64 {
-    (a.0 - b.0).hypot(a.1 - b.1)
+fn edge_weight(a: Point, b: Point, metric: DistanceMetric) -> f64 {
+    let dx = a.0 - b.0;
+    let dy = a.1 - b.1;
+    let d = dx.hypot(dy);
+    match metric {
+        DistanceMetric::TsplibEuc2d => (d + 0.5).floor(),
+        DistanceMetric::EuclideanFloat => d,
+    }
 }
 
-/// Precompute all pairwise Euclidean distances in O(n^2) indexed by vertex ID.
-pub fn build_distance_matrix(points: &[Point]) -> Vec<Vec<f64>> {
+/// Precompute pairwise distances in O(n^2) using vertex indices.
+pub fn build_distance_matrix(points: &[Point], metric: DistanceMetric) -> Vec<Vec<f64>> {
     let n = points.len();
     let mut mat = vec![vec![0.0; n]; n];
     for i in 0..n {
         for j in (i + 1)..n {
-            let d = euclidean_dist(points[i], points[j]);
-            mat[i][j] = d;
-            mat[j][i] = d;
+            let w = edge_weight(points[i], points[j], metric);
+            mat[i][j] = w;
+            mat[j][i] = w;
         }
     }
     mat
 }
 
-/// Perpendicular distance from p to segment AB, returning None if the
-/// orthogonal projection falls outside [0, 1].
+/// Perpendicular distance from p to segment AB in floating point, returning None
+/// if the orthogonal projection falls outside [0, 1].
 #[inline]
 pub fn strict_segment_perp(p: Point, a: Point, b: Point) -> Option<f64> {
     let dx = b.0 - a.0;
@@ -48,7 +80,7 @@ pub fn strict_segment_perp(p: Point, a: Point, b: Point) -> Option<f64> {
     let len_sq = dx * dx + dy * dy;
 
     if len_sq <= EPS * EPS {
-        return Some(euclidean_dist(p, a));
+        return Some((p.0 - a.0).hypot(p.1 - a.1));
     }
 
     let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len_sq;
@@ -56,12 +88,14 @@ pub fn strict_segment_perp(p: Point, a: Point, b: Point) -> Option<f64> {
         return None;
     }
 
-    let proj = (a.0 + t * dx, a.1 + t * dy);
-    Some(euclidean_dist(p, proj))
+    let proj_x = a.0 + t * dx;
+    let proj_y = a.1 + t * dy;
+    Some((p.0 - proj_x).hypot(p.1 - proj_y))
 }
 
 /// Counter-clockwise convex hull indices via Monotone Chain.
 /// Breaks ties by vertex index to prevent coordinate-collision issues.
+/// Leaves collinear sets with their exact 2 hull vertices without artificial padding.
 pub fn convex_hull_indices(points: &[Point]) -> Vec<usize> {
     let n = points.len();
     if n <= 2 {
@@ -101,20 +135,6 @@ pub fn convex_hull_indices(points: &[Point]) -> Vec<usize> {
     lower.pop();
     upper.pop();
     lower.extend(upper);
-
-    // Fallback for collinear point clouds with fewer than 3 hull vertices
-    if lower.len() < 3 {
-        let mut hull_set: HashSet<usize> = lower.iter().copied().collect();
-        for &idx in &indexed {
-            if hull_set.insert(idx) {
-                lower.push(idx);
-            }
-            if lower.len() == 3 {
-                break;
-            }
-        }
-    }
-
     lower
 }
 
@@ -251,31 +271,25 @@ pub fn isp_chi_insertion(points: &[Point], dist: &[Vec<f64>], hull: &[usize]) ->
 #[inline]
 pub fn tour_length(tour: &[usize], dist: &[Vec<f64>]) -> f64 {
     let n = tour.len();
-    (0..n)
-        .map(|i| dist[tour[i]][tour[(i + 1) % n]])
-        .sum()
+    (0..n).map(|i| dist[tour[i]][tour[(i + 1) % n]]).sum()
 }
 
 pub fn build_neighbor_candidates(n: usize, dist: &[Vec<f64>], k: usize) -> Vec<Vec<usize>> {
     let mut candidates = Vec::with_capacity(n);
     for i in 0..n {
         let mut neighbors: Vec<usize> = (0..n).filter(|&j| j != i).collect();
-        neighbors.sort_by(|&a, &b| {
-            dist[i][a]
-                .total_cmp(&dist[i][b])
-                .then_with(|| a.cmp(&b))
-        });
+        neighbors.sort_by(|&a, &b| dist[i][a].total_cmp(&dist[i][b]).then_with(|| a.cmp(&b)));
         neighbors.truncate(k);
         candidates.push(neighbors);
     }
     candidates
 }
 
-/// Candidate-accelerated 2-Opt operating strictly on vertex indices.
+/// 2-Opt local search. When `neighbor_candidates` is `None`, tests all non-adjacent edges.
 pub fn two_opt(
     tour: &mut [usize],
     dist: &[Vec<f64>],
-    neighbor_candidates: &[Vec<usize>],
+    neighbor_candidates: Option<&[Vec<usize>]>,
 ) -> usize {
     let n = tour.len();
     let mut swaps = 0;
@@ -293,17 +307,20 @@ pub fn two_opt(
             let mut b = tour[(i + 1) % n];
             let mut removed_ab = dist[a][b];
 
-            let mut js: Vec<usize> = neighbor_candidates[a]
-                .iter()
-                .filter_map(|&c| {
-                    let pos = position[c];
-                    if c != b && pos > i + 1 {
-                        Some(pos)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let mut js: Vec<usize> = match neighbor_candidates {
+                Some(cands) => cands[a]
+                    .iter()
+                    .filter_map(|&c| {
+                        let pos = position[c];
+                        if c != b && pos > i + 1 {
+                            Some(pos)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+                None => ((i + 2)..n).collect(),
+            };
             js.sort_unstable();
 
             for j in js {
@@ -330,11 +347,12 @@ pub fn two_opt(
     swaps
 }
 
-/// Full Or-Opt relocating chains of length k in {1, 2, 3} with forward and reversed orientations.
+/// Full Or-Opt relocating chains of length k in 1..=max_segment_len with forward and reversed
+/// orientations. When `neighbor_candidates` is `None`, evaluates all valid target edges.
 pub fn full_or_opt(
     tour: &mut Vec<usize>,
     dist: &[Vec<f64>],
-    neighbor_candidates: &[Vec<usize>],
+    neighbor_candidates: Option<&[Vec<usize>]>,
     max_segment_len: usize,
 ) -> usize {
     let n = tour.len();
@@ -383,34 +401,54 @@ pub fn full_or_opt(
                 let mut best_target_after: Option<usize> = None;
                 let mut best_reverse = false;
 
+                let mut target_nodes: Vec<usize> = Vec::new();
                 let mut seen_targets = HashSet::new();
-                for &endpoint in &[first_node, last_node] {
-                    for &nbr in &neighbor_candidates[endpoint] {
-                        let nbr_pos = position[nbr];
-                        if !in_segment[nbr_pos] && nbr_pos != prev_idx && seen_targets.insert(nbr) {
-                            let b = tour[(nbr_pos + 1) % n];
-                            let removed_ab = dist[nbr][b];
 
-                            // Forward orientation: nbr -> first_node ... last_node -> b
-                            let ins_fwd = dist[nbr][first_node] + dist[last_node][b] - removed_ab;
-                            let delta_fwd = ins_fwd - removal_gain;
-                            if delta_fwd < best_delta {
-                                best_delta = delta_fwd;
-                                best_target_after = Some(nbr);
-                                best_reverse = false;
-                            }
-
-                            // Reversed orientation (for seg_len >= 2): nbr -> last_node ... first_node -> b
-                            if seg_len >= 2 {
-                                let ins_rev =
-                                    dist[nbr][last_node] + dist[first_node][b] - removed_ab;
-                                let delta_rev = ins_rev - removal_gain;
-                                if delta_rev < best_delta {
-                                    best_delta = delta_rev;
-                                    best_target_after = Some(nbr);
-                                    best_reverse = true;
+                match neighbor_candidates {
+                    Some(cands) => {
+                        for &endpoint in &[first_node, last_node] {
+                            for &nbr in &cands[endpoint] {
+                                let nbr_pos = position[nbr];
+                                if !in_segment[nbr_pos]
+                                    && nbr_pos != prev_idx
+                                    && seen_targets.insert(nbr)
+                                {
+                                    target_nodes.push(nbr);
                                 }
                             }
+                        }
+                    }
+                    None => {
+                        for (pos, &node) in tour.iter().enumerate() {
+                            if !in_segment[pos] && pos != prev_idx {
+                                target_nodes.push(node);
+                            }
+                        }
+                    }
+                }
+
+                for a in target_nodes {
+                    let j = position[a];
+                    let b = tour[(j + 1) % n];
+                    let removed_ab = dist[a][b];
+
+                    // Forward orientation: a -> first_node ... last_node -> b
+                    let ins_fwd = dist[a][first_node] + dist[last_node][b] - removed_ab;
+                    let delta_fwd = ins_fwd - removal_gain;
+                    if delta_fwd < best_delta {
+                        best_delta = delta_fwd;
+                        best_target_after = Some(a);
+                        best_reverse = false;
+                    }
+
+                    // Reversed orientation (seg_len >= 2): a -> last_node ... first_node -> b
+                    if seg_len >= 2 {
+                        let ins_rev = dist[a][last_node] + dist[first_node][b] - removed_ab;
+                        let delta_rev = ins_rev - removal_gain;
+                        if delta_rev < best_delta {
+                            best_delta = delta_rev;
+                            best_target_after = Some(a);
+                            best_reverse = true;
                         }
                     }
                 }
@@ -441,7 +479,7 @@ pub fn full_or_opt(
                     }
 
                     relocations += 1;
-                    improved = True;
+                    improved = true;
                 } else {
                     i += 1;
                 }
@@ -473,25 +511,32 @@ pub fn validate_input(points: &[Point], allow_duplicates: bool) -> Result<(), St
     Ok(())
 }
 
-pub fn solve_isp_chi(points: &[Point], allow_duplicates: bool) -> Result<IspChiResult, String> {
+pub fn solve_isp_chi_with_config(
+    points: &[Point],
+    allow_duplicates: bool,
+    config: SearchConfig,
+) -> Result<IspChiResult, String> {
     let start_time = Instant::now();
     validate_input(points, allow_duplicates)?;
 
     let n = points.len();
-    let dist = build_distance_matrix(points);
+    let dist = build_distance_matrix(points, config.metric);
     let hull = convex_hull_indices(points);
     let mut tour = isp_chi_insertion(points, &dist, &hull);
 
     let t_init = Instant::now();
     let len_init = tour_length(&tour, &dist);
 
-    let candidates = build_neighbor_candidates(n, &dist, 15.min(n - 1));
+    let candidate_storage = config
+        .candidate_k
+        .map(|k| build_neighbor_candidates(n, &dist, k.min(n - 1)));
+    let candidate_slice = candidate_storage.as_deref();
 
-    let swaps = two_opt(&mut tour, &dist, &candidates);
+    let swaps = two_opt(&mut tour, &dist, candidate_slice);
     let t_2opt = Instant::now();
     let len_2opt = tour_length(&tour, &dist);
 
-    let relocations = full_or_opt(&mut tour, &dist, &candidates, 3);
+    let relocations = full_or_opt(&mut tour, &dist, candidate_slice, config.max_segment_len);
     let t_final = Instant::now();
     let len_final = tour_length(&tour, &dist);
 
@@ -526,8 +571,11 @@ pub fn solve_isp_chi(points: &[Point], allow_duplicates: bool) -> Result<IspChiR
     })
 }
 
+pub fn solve_isp_chi(points: &[Point], allow_duplicates: bool) -> Result<IspChiResult, String> {
+    solve_isp_chi_with_config(points, allow_duplicates, SearchConfig::default())
+}
+
 fn main() {
-    // Simple deterministic LCG for standalone execution without external crates
     let mut seed: u64 = 42;
     let mut next_f64 = || -> f64 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -535,7 +583,6 @@ fn main() {
     };
 
     let mut points: Vec<Point> = (0..300).map(|_| (next_f64(), next_f64())).collect();
-    // Inject duplicate coordinate to verify collision-free execution
     points.push(points[0]);
 
     let res = solve_isp_chi(&points, true).expect("ISP-CHI solver failed");
