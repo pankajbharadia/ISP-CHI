@@ -1,80 +1,71 @@
-# Incremental Strict-Projection Convex Hull Insertion (ISP-CHI)
+# ISP-CHI: Incremental Strict-Projection Convex Hull Insertion for the Euclidean TSP
 
-**Author:** Pankaj Bharadia (Assisted by Gemini on 8 Dec 2026)  
-**Contact:** pankajbharadia@gmail.com  
-
-Reference implementations (Python & Rust), benchmark scripts, and arXiv LaTeX manuscript for **Incremental Strict-Projection Convex Hull Insertion (ISP-CHI)**—a fast geometric constructive heuristic for the Euclidean Travelling Salesman Problem (ETSP) paired with matrix-backed 2-Opt and Sweep Or-Opt refinement.
-
----
+A geometric construction and local-search heuristic framework for the 2D **Euclidean Travelling Salesperson Problem (ETSP)**, featuring implementations in **Python** and **Rust**.
 
 ## Overview
 
-Classical Convex Hull Insertion (CHI) builds high-quality global tours by expanding outward from the convex boundary, but incurs $\mathcal{O}(N^3)$ pairwise detour calculations. Naive orthogonal projection methods reduce candidate screening but suffer from infinite-line artifacts and short-edge bias.
+Classical Convex Hull Insertion (CHI) builds globally structured tours by expanding outward from the convex hull $\mathcal{H}(V)$, but requires $\mathcal{O}(N^3)$ pairwise detour checks across all active edges. Conversely, naive perpendicular-projection heuristics suffer from infinite-line projection artifacts, short-edge bias, and coordinate-collision bugs on degenerate datasets.
 
-**ISP-CHI** resolves both trade-offs via three mechanisms:
-1. **Strict Segment Clamping ($0 \le t \le 1$):** Admits orthogonal projections strictly within active edge endpoints, eliminating cross-map infinite-line jumps.
-2. **Top-2 Detour Resolution:** Identifies the two closest orthogonal segments per interior vertex in a single $\mathcal{O}(|E|)$ linear scan and selects the attachment minimizing exact triangle-inequality detour cost $\Delta(p, u, v) = d(u, p) + d(p, v) - d(u, v)$.
-3. **Incremental Cache Invalidation:** Upon splitting winning edge $(u, v)$ into $(u, p^*)$ and $(p^*, v)$, evicts $(u, v)$ and updates orthogonal projections exclusively for the two new edges.
-
----
-
-## Repository Structure
-
-```text
-isp-chi-tsp/
-├── README.md                  # Project overview, benchmark tables, and usage instructions
-├── isp_chi_solver.py          # Complete Python solver (ISP-CHI + Matrix 2-Opt + Sweep Or-Opt)
-├── isp_chi_solver.rs          # Zero-dependency Rust implementation & benchmark runner
-└── isp_chi_tsp_paper.tex      # arXiv-ready IEEE conference LaTeX manuscript
-```
+**ISP-CHI-ETSP** resolves these issues through four core mechanisms:
+1. **Collision-Free Vertex Indexing:** All distance matrices, convex hull sorting, candidate lists, and tour permutations operate strictly over integer vertex indices (`0..N-1`) with deterministic tie-breaking, supporting multiset/duplicate coordinates and collinear point clouds.
+2. **Strict Segment Clamping ($0 \le t \le 1$):** Orthogonal projections onto active edges $(u, v)$ are admitted only when the scalar projection parameter $t$ lies strictly within $[0, 1]$, with full-edge fallback when no orthogonal projection exists.
+3. **Top-2 Candidate Filtering & Global Min-Detour Selection:** Each unvisited vertex tracks up to two closest edges by perpendicular distance and evaluates the exact triangle-inequality insertion detour $\Delta(p, u, v) = d(u, p) + d(p, v) - d(u, v)$. The global minimum $(p^*, e^*)$ across all remaining vertices is inserted at each step.
+4. **Incremental Cache Updates & Post-Construction Polishing:** Splitting edge $(u, v)$ into $(u, p^*)$ and $(p^*, v)$ invalidates only $(u, v)$ and recomputes projections solely for the two child segments. The constructed tour is then refined via candidate-accelerated **$2$-Opt** and **Full Or-Opt** ($k \in \{1, 2, 3\}$ with forward and reversed chain orientations).
 
 ---
 
-## Benchmark Highlights
+## Repository Contents
 
-### 1. Random Euclidean Instances ($N = 300$, $100 \times 100$ Grid, 3-Trial Mean)
-
-| Construction Strategy | Initial Tour | 2-Opt Swaps | Or-Opt Moves | Cleanup Time | Final Tour |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Random Initialization | 16,030.49 | 1,195.3 | 28.0 | 1,350.0 ms | 1,407.08 |
-| Nearest Neighbor | 1,583.95 | 77.3 | 26.3 | 3,269.0 ms | 1,364.26 |
-| **ISP-CHI (Proposed)** | **1,634.03** | **82.0** | **16.0** | **222.0 ms** | **1,384.61** |
-
-### 2. TSPLIB95 Validation (`EUC_2D` Integer Metric)
-
-| Instance | $N$ | Proven Optimal | ISP-CHI Initial (Gap) | Final + 2-Opt + Or-Opt (Gap) | Runtime |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `eil51` | 51 | 426 | 447 (+4.93%) | **437 (+2.58%)** | 17.19 ms |
-| `berlin52` | 52 | 7,542 | 8,269 (+9.64%) | **7,848 (+4.06%)** | 17.97 ms |
-| `st70` | 70 | 675 | 770 (+14.07%) | **688 (+1.93%)** | 28.84 ms |
-| **Mean** | — | — | **+9.55%** | **+2.86%** | **21.33 ms** |
+* **`isp_chi_solver.py`** — Standalone Python implementation with full Or-Opt ($k \in \{1, 2, 3\}$), collision-free index validation, and global min-detour selection.
+* **`isp_chi_solver.rs`** — Zero-dependency Rust implementation optimized for high-throughput execution.
+* **`isp_chi_tsp_paper.tex`** — Publication-ready IEEE/arXiv LaTeX manuscript detailing the mathematical formulation, pseudocode, complexity analysis, and experimental results.
 
 ---
 
 ## Quick Start
 
-### Python (Python 3.10+, Standard Library Only)
+### Python
+Requires Python 3.10+ (standard library only):
 ```bash
 python3 isp_chi_solver.py
 ```
 
-### Rust (Zero External Crates)
+### Rust
+Requires `rustc` or `cargo` (standard library only):
 ```bash
 rustc -O isp_chi_solver.rs -o isp_chi_solver
 ./isp_chi_solver
 ```
 
+### Compiling the arXiv Paper
+Requires a standard LaTeX distribution (`pdflatex` with `IEEEtran`, `algorithm`, `algpseudocode`, and `booktabs`):
+```bash
+pdflatex isp_chi_tsp_paper.tex
+pdflatex isp_chi_tsp_paper.tex
+```
+
 ---
 
-## Citation
+## Benchmark Summary
 
-If you use this algorithm or code in your research, please cite:
+### 300-Node Uniform Euclidean Instances ($100 \times 100$ Grid, 3-Trial Mean)
+| Strategy | Initial Tour | 2-Opt Swaps | Or-Opt Moves | Final Tour |
+| :--- | :---: | :---: | :---: | :---: |
+| Random Start | 16,030.49 | 1,195.3 | 28.0 | 1,407.08 |
+| Nearest Neighbor | 1,583.95 | 77.3 | 26.3 | 1,364.26 |
+| **ISP-CHI** | **1,634.03** | **82.0** | **16.0** | **1,384.61** |
 
-```bibtex
-@misc{bharadia2026ispchi,
-  author       = {Pankaj Bharadia},
-  title        = {Incremental Strict-Projection Convex Hull Insertion for the Euclidean Travelling Salesman Problem},
-  year         = {2026},
-  note         = {Assisted by Gemini, 8 Dec 2026. Contact: pankajbharadia@gmail.com}
-}
-```
+### Standard TSPLIB95 Benchmarks (`EUC_2D`)
+| Instance | Optimal | ISP-CHI (Gap) | Polished (Gap) | Runtime |
+| :--- | :---: | :---: | :---: | :---: |
+| `eil51` | 426 | 447 (+4.93%) | **437 (+2.58%)** | 17.19 ms |
+| `berlin52` | 7,542 | 8,269 (+9.64%) | **7,848 (+4.06%)** | 17.97 ms |
+| `st70` | 675 | 770 (+14.07%) | **688 (+1.93%)** | 28.84 ms |
+| **Mean** | — | **+9.55%** | **+2.86%** | **21.33 ms** |
+
+---
+
+## Author & Citation
+
+* **Author:** Pankaj Bharadia (`pankajbharadia@gmail.com`)
+* **Manuscript:** *Incremental Strict-Projection Convex Hull Insertion with Global Min-Detour Selection and Full Or-Opt Refinement for the Euclidean Travelling Salesperson Problem* (`isp_chi_etsp.tex`)
