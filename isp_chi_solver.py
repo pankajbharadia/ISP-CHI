@@ -1,3 +1,4 @@
+import csv
 from dataclasses import dataclass
 from enum import Enum
 import math
@@ -26,6 +27,14 @@ class SearchConfig:
     max_segment_len: int = 1
     allow_wrapping_or_opt: bool = False
     metric: DistanceMetric = DistanceMetric.TSPLIB_EUC_2D
+
+    def __post_init__(self) -> None:
+        if self.candidate_k is not None and self.candidate_k < 0:
+            raise ValueError(f"candidate_k must be non-negative or None, got {self.candidate_k}.")
+        if self.max_segment_len < 0:
+            raise ValueError(
+                f"max_segment_len must be non-negative, got {self.max_segment_len}."
+            )
 
     @classmethod
     def fast(cls) -> "SearchConfig":
@@ -155,6 +164,8 @@ class IspChiResult:
 
 @dataclass
 class BenchmarkRecord:
+    """Per-run benchmark record; gap_percent is NaN when optimal_length <= 0."""
+
     instance: str
     algorithm: str
     dimension: int
@@ -241,21 +252,39 @@ def load_optima_csv(path: str | Path) -> dict[str, float]:
         raise FileNotFoundError(f"Optima CSV not found: {p}")
 
     optima: dict[str, float] = {}
-    with p.open("r", encoding="utf-8") as fh:
-        for line_idx, raw in enumerate(fh, start=1):
-            line = raw.strip()
-            if not line:
+    with p.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.reader(fh)
+        header_checked = False
+        for line_idx, row in enumerate(reader, start=1):
+            if not row or all(cell.strip() == "" for cell in row):
                 continue
-            if line_idx == 1 and line.lower().startswith("instance,"):
+            first_cell = row[0].strip()
+            if first_cell.startswith("#") or first_cell.startswith(";"):
                 continue
-            if "," not in line:
-                raise ValueError(f"Invalid optima CSV line {line_idx}: '{line}'")
-            inst, val_str = line.split(",", 1)
-            val = float(val_str.strip())
+            if not header_checked:
+                header_checked = True
+                if len(row) >= 2 and first_cell.lower() == "instance" and row[1].strip().lower() == "optimal_length":
+                    continue
+            if len(row) < 2:
+                raise ValueError(f"Invalid optima CSV row {line_idx}: expected 2 columns.")
+            inst = first_cell.lower()
+            val = float(row[1].strip())
             if not math.isfinite(val) or val <= 0.0:
-                raise ValueError(f"Invalid optimal value on line {line_idx}: {val}")
-            optima[inst.strip().lower()] = val
+                raise ValueError(f"Invalid optimal value on row {line_idx}: {val}")
+            optima[inst] = val
     return optima
+
+
+def _split_tsplib_header(line: str) -> tuple[str, str] | None:
+    if ":" in line:
+        key, val = line.split(":", 1)
+        return key.strip().upper(), val.strip()
+    parts = line.split(None, 1)
+    if len(parts) == 2:
+        key_upper = parts[0].strip().upper()
+        if key_upper in {"NAME", "TYPE", "COMMENT", "DIMENSION", "EDGE_WEIGHT_TYPE", "DISPLAY_DATA_TYPE"}:
+            return key_upper, parts[1].strip()
+    return None
 
 
 def parse_tsplib_file(path: str | Path) -> TsplibInstance:
@@ -294,10 +323,9 @@ def parse_tsplib_file(path: str | Path) -> TsplibInstance:
             coords.append((node_id, x, y))
             continue
 
-        if ":" in line:
-            key, val = line.split(":", 1)
-            k = key.strip().upper()
-            v = val.strip()
+        parsed_hdr = _split_tsplib_header(line)
+        if parsed_hdr is not None:
+            k, v = parsed_hdr
             if k == "NAME":
                 name = v
             elif k == "TYPE":
@@ -339,6 +367,9 @@ def parse_tsplib_file(path: str | Path) -> TsplibInstance:
             raise ValueError(f"Duplicate node ID {node_id} in '{name}'.")
         seen_ids[node_id] = True
         points.append((x, y))
+
+    if not all(seen_ids[1:]):
+        raise ValueError(f"Missing one or more node IDs in 1..={dimension} for '{name}'.")
 
     return TsplibInstance(
         name=name,
@@ -387,6 +418,18 @@ def validate_distance_matrix(dist: Sequence[Sequence[float]], n: int) -> None:
                 raise ValueError(
                     f"Asymmetric distance matrix at ({i}, {j}): {d_ij} vs {d_ji}."
                 )
+
+
+def _validate_tour_permutation(tour: Sequence[int], n: int) -> None:
+    if len(tour) != n:
+        raise ValueError(f"Tour length {len(tour)} != expected {n}.")
+    seen = [False] * n
+    for node in tour:
+        if node < 0 or node >= n:
+            raise ValueError(f"Out-of-range vertex index {node} in tour (expected 0..{n - 1}).")
+        if seen[node]:
+            raise ValueError(f"Duplicate vertex index {node} in tour.")
+        seen[node] = True
 
 
 def strict_segment_perp(p: Point, a: Point, b: Point) -> float | None:
@@ -639,11 +682,15 @@ def two_opt(
     tour: list[int],
     dist: Sequence[Sequence[float]],
     neighbor_candidates: Sequence[Sequence[int]] | None = None,
+    *,
+    validate_matrix: bool = True,
 ) -> tuple[int, int]:
     n = len(tour)
     if n < 4:
         return 0, 0
-    validate_distance_matrix(dist, n)
+    _validate_tour_permutation(tour, n)
+    if validate_matrix:
+        validate_distance_matrix(dist, n)
 
     swaps = 0
     evaluations = 0
@@ -660,27 +707,52 @@ def two_opt(
             b = tour[(i + 1) % n]
             removed_ab = dist[a][b]
 
-            cand_iter = (
-                neighbor_candidates[a] if neighbor_candidates is not None else tour[i + 2 : n]
-            )
-            for c in cand_iter:
-                j = position[c]
-                if c == b or j <= i + 1:
-                    continue
-                if i == 0 and j == n - 1:
-                    continue
+            if neighbor_candidates is not None:
+                cands = neighbor_candidates[a]
+                cand_idx = 0
+                while cand_idx < len(cands):
+                    c = cands[cand_idx]
+                    j = position[c]
+                    if c == b or j <= i + 1 or (i == 0 and j == n - 1):
+                        cand_idx += 1
+                        continue
 
-                evaluations += 1
-                d = tour[(j + 1) % n]
-                delta = dist[a][c] + dist[b][d] - removed_ab - dist[c][d]
-                if delta < -EPS:
-                    tour[i + 1 : j + 1] = reversed(tour[i + 1 : j + 1])
-                    swaps += 1
-                    improved = True
-                    for idx in range(i + 1, j + 1):
-                        position[tour[idx]] = idx
-                    b = tour[i + 1]
-                    removed_ab = dist[a][b]
+                    evaluations += 1
+                    d = tour[(j + 1) % n]
+                    delta = dist[a][c] + dist[b][d] - removed_ab - dist[c][d]
+                    if delta < -EPS:
+                        tour[i + 1 : j + 1] = reversed(tour[i + 1 : j + 1])
+                        swaps += 1
+                        improved = True
+                        for idx in range(i + 1, j + 1):
+                            position[tour[idx]] = idx
+                        b = tour[i + 1]
+                        removed_ab = dist[a][b]
+                        # Restart candidate scan for updated edge (a, b)
+                        cand_idx = 0
+                    else:
+                        cand_idx += 1
+            else:
+                j = i + 2
+                while j < n:
+                    if i == 0 and j == n - 1:
+                        j += 1
+                        continue
+                    c = tour[j]
+                    evaluations += 1
+                    d = tour[(j + 1) % n]
+                    delta = dist[a][c] + dist[b][d] - removed_ab - dist[c][d]
+                    if delta < -EPS:
+                        tour[i + 1 : j + 1] = reversed(tour[i + 1 : j + 1])
+                        swaps += 1
+                        improved = True
+                        for idx in range(i + 1, j + 1):
+                            position[tour[idx]] = idx
+                        b = tour[i + 1]
+                        removed_ab = dist[a][b]
+                        j = i + 2
+                    else:
+                        j += 1
 
     return swaps, evaluations
 
@@ -715,8 +787,8 @@ def _or_opt_non_wrapping_pass(
         for seg_len in range(1, max_k + 1):
             i = 0
             while i + seg_len <= n:
-                for idx in range(n):
-                    in_segment[idx] = i <= idx < i + seg_len
+                for idx in range(i, i + seg_len):
+                    in_segment[idx] = True
 
                 seg_nodes = tour[i : i + seg_len]
                 prev_idx = (i + n - 1) % n
@@ -737,8 +809,7 @@ def _or_opt_non_wrapping_pass(
                 best_target_after: int | None = None
                 best_reverse = False
 
-                for idx in range(n):
-                    target_seen[idx] = False
+                target_seen = [False] * n
                 target_nodes.clear()
 
                 def consider_target(a: int) -> None:
@@ -780,13 +851,17 @@ def _or_opt_non_wrapping_pass(
                             best_target_after = a
                             best_reverse = True
 
+                for idx in range(i, i + seg_len):
+                    in_segment[idx] = False
+
                 if best_target_after is not None:
                     chain = list(reversed(seg_nodes)) if best_reverse else list(seg_nodes)
                     remaining_tour.clear()
                     remaining_tour.extend(tour[:i])
                     remaining_tour.extend(tour[i + seg_len :])
 
-                    insert_pos = remaining_tour.index(best_target_after) + 1
+                    rem_pos = {node: idx for idx, node in enumerate(remaining_tour)}
+                    insert_pos = rem_pos[best_target_after] + 1
                     remaining_tour[insert_pos:insert_pos] = chain
                     tour[:] = remaining_tour
 
@@ -807,11 +882,17 @@ def full_or_opt(
     neighbor_candidates: Sequence[Sequence[int]] | None = None,
     max_segment_len: int = 3,
     allow_wrapping: bool = False,
+    *,
+    validate_matrix: bool = True,
 ) -> tuple[int, int]:
+    if max_segment_len < 0:
+        raise ValueError(f"max_segment_len must be non-negative, got {max_segment_len}.")
     n = len(tour)
-    if n < 4 or max_segment_len <= 0:
+    if n < 4 or max_segment_len == 0:
         return 0, 0
-    validate_distance_matrix(dist, n)
+    _validate_tour_permutation(tour, n)
+    if validate_matrix:
+        validate_distance_matrix(dist, n)
 
     if not allow_wrapping:
         return _or_opt_non_wrapping_pass(tour, dist, neighbor_candidates, max_segment_len)
@@ -874,7 +955,9 @@ def solve_isp_chi_with_config(
     t_cand = time.perf_counter()
 
     if cfg.enable_2opt:
-        swaps, two_opt_evaluations = two_opt(tour, dist, candidates)
+        swaps, two_opt_evaluations = two_opt(
+            tour, dist, candidates, validate_matrix=False
+        )
     else:
         swaps, two_opt_evaluations = 0, 0
     t_2opt = time.perf_counter()
@@ -887,6 +970,7 @@ def solve_isp_chi_with_config(
             candidates,
             max_segment_len=cfg.max_segment_len,
             allow_wrapping=cfg.allow_wrapping_or_opt,
+            validate_matrix=False,
         )
     else:
         relocations, or_opt_evaluations = 0, 0
@@ -895,8 +979,7 @@ def solve_isp_chi_with_config(
 
     algorithm_runtime_ms = (t_final - t_start) * 1000.0
 
-    if len(tour) != n or len(set(tour)) != n or set(tour) != set(range(n)):
-        raise ValueError("Tour is not a valid permutation of 0..n-1.")
+    _validate_tour_permutation(tour, n)
 
     if len_2opt > len_init + TOL or len_final > len_2opt + TOL:
         raise ValueError("Local search increased tour length beyond numerical tolerance.")
@@ -936,7 +1019,9 @@ def solve_isp_chi_with_config(
 
 
 def solve_isp_chi(points: Sequence[Point], allow_duplicates: bool = True) -> IspChiResult:
-    return solve_isp_chi_with_config(points, allow_duplicates=allow_duplicates, config=SearchConfig.fast())
+    return solve_isp_chi_with_config(
+        points, allow_duplicates=allow_duplicates, config=SearchConfig.fast()
+    )
 
 
 def run_benchmark_series(
@@ -951,7 +1036,9 @@ def run_benchmark_series(
 
     for _ in range(run_count):
         res = solve_isp_chi_with_config(instance.points, allow_duplicates=False, config=config)
-        records.append(BenchmarkRecord.from_result(instance.name, algorithm_name, optimal_length, res))
+        records.append(
+            BenchmarkRecord.from_result(instance.name, algorithm_name, optimal_length, res)
+        )
 
     finals = [r.final_length for r in records]
     best_length = min(finals)
@@ -990,27 +1077,45 @@ def run_benchmark_series(
     return records, summary
 
 
-def _escape_csv_field(field: str) -> str:
-    if any(ch in field for ch in (',', '"', "\n", "\r")):
-        return '"' + field.replace('"', '""') + '"'
-    return field
-
-
 def write_records_csv(path: str | Path, records: Sequence[BenchmarkRecord]) -> None:
-    header = (
-        "instance,algorithm,dimension,optimal_length,initial_length,final_length,"
-        "gap_percent,algorithm_runtime_ms,total_runtime_ms,swaps,relocations,"
-        "two_opt_evaluations,or_opt_evaluations\n"
-    )
-    lines = [header]
-    for r in records:
-        lines.append(
-            f"{_escape_csv_field(r.instance)},{_escape_csv_field(r.algorithm)},"
-            f"{r.dimension},{r.optimal_length:.2f},{r.initial_length:.2f},{r.final_length:.2f},"
-            f"{r.gap_percent:.4f},{r.algorithm_runtime_ms:.4f},{r.total_runtime_ms:.4f},"
-            f"{r.swaps},{r.relocations},{r.two_opt_evaluations},{r.or_opt_evaluations}\n"
-        )
-    Path(path).write_text("".join(lines), encoding="utf-8")
+    """Write benchmark records to CSV; gap_percent is serialized as 'nan' when optimum is unknown."""
+    p = Path(path)
+    fieldnames = [
+        "instance",
+        "algorithm",
+        "dimension",
+        "optimal_length",
+        "initial_length",
+        "final_length",
+        "gap_percent",
+        "algorithm_runtime_ms",
+        "total_runtime_ms",
+        "swaps",
+        "relocations",
+        "two_opt_evaluations",
+        "or_opt_evaluations",
+    ]
+    with p.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in records:
+            writer.writerow(
+                {
+                    "instance": r.instance,
+                    "algorithm": r.algorithm,
+                    "dimension": r.dimension,
+                    "optimal_length": f"{r.optimal_length:.2f}",
+                    "initial_length": f"{r.initial_length:.2f}",
+                    "final_length": f"{r.final_length:.2f}",
+                    "gap_percent": "nan" if math.isnan(r.gap_percent) else f"{r.gap_percent:.4f}",
+                    "algorithm_runtime_ms": f"{r.algorithm_runtime_ms:.4f}",
+                    "total_runtime_ms": f"{r.total_runtime_ms:.4f}",
+                    "swaps": r.swaps,
+                    "relocations": r.relocations,
+                    "two_opt_evaluations": r.two_opt_evaluations,
+                    "or_opt_evaluations": r.or_opt_evaluations,
+                }
+            )
 
 
 if __name__ == "__main__":
@@ -1019,6 +1124,17 @@ if __name__ == "__main__":
     pts.append(pts[0])
 
     res = solve_isp_chi(pts, allow_duplicates=True)
-    print(f"1. ISP-CHI Initial: {res.len_init:.2f} (dist: {res.time_dist_ms:.2f} ms, init: {res.time_init_ms:.2f} ms)")
-    print(f"2. After 2-Opt:     {res.len_2opt:.2f} (cand: {res.time_cand_ms:.2f} ms, 2opt: {res.time_2opt_ms:.2f} ms, {res.swaps} swaps, {res.two_opt_evaluations} evals)")
-    print(f"3. After Or-Opt:    {res.len_final:.2f} (oropt: {res.time_oropt_ms:.2f} ms, {res.relocations} relocations, {res.or_opt_evaluations} evals)")
+    print(
+        f"1. ISP-CHI Initial: {res.len_init:.2f} "
+        f"(dist: {res.time_dist_ms:.2f} ms, init: {res.time_init_ms:.2f} ms)"
+    )
+    print(
+        f"2. After 2-Opt:     {res.len_2opt:.2f} "
+        f"(cand: {res.time_cand_ms:.2f} ms, 2opt: {res.time_2opt_ms:.2f} ms, "
+        f"{res.swaps} swaps, {res.two_opt_evaluations} evals)"
+    )
+    print(
+        f"3. After Or-Opt:    {res.len_final:.2f} "
+        f"(oropt: {res.time_oropt_ms:.2f} ms, {res.relocations} relocations, "
+        f"{res.or_opt_evaluations} evals)"
+    )
