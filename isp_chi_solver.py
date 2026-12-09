@@ -1,74 +1,426 @@
+from dataclasses import dataclass
+from enum import Enum
 import math
+from pathlib import Path
 import random
+import statistics
 import time
 from typing import Sequence
 
-Point = tuple[float, float]
 EPS = 1e-9
 TOL = 1e-7
 
+Point = tuple[float, float]
 
-def build_distance_matrix(points: Sequence[Point]) -> list[list[float]]:
-    """Precompute all pairwise Euclidean distances in O(n^2) using vertex indices."""
+
+class DistanceMetric(str, Enum):
+    TSPLIB_EUC_2D = "TsplibEuc2d"
+    EUCLIDEAN_FLOAT = "EuclideanFloat"
+
+
+@dataclass(frozen=True)
+class SearchConfig:
+    candidate_k: int | None = 15
+    enable_2opt: bool = True
+    enable_or_opt: bool = True
+    max_segment_len: int = 1
+    allow_wrapping_or_opt: bool = False
+    metric: DistanceMetric = DistanceMetric.TSPLIB_EUC_2D
+
+    @classmethod
+    def fast(cls) -> "SearchConfig":
+        return cls(
+            candidate_k=15,
+            enable_2opt=True,
+            enable_or_opt=True,
+            max_segment_len=1,
+            allow_wrapping_or_opt=False,
+            metric=DistanceMetric.TSPLIB_EUC_2D,
+        )
+
+    @classmethod
+    def medium(cls) -> "SearchConfig":
+        return cls(
+            candidate_k=30,
+            enable_2opt=True,
+            enable_or_opt=True,
+            max_segment_len=2,
+            allow_wrapping_or_opt=False,
+            metric=DistanceMetric.TSPLIB_EUC_2D,
+        )
+
+    @classmethod
+    def strong(cls) -> "SearchConfig":
+        return cls(
+            candidate_k=30,
+            enable_2opt=True,
+            enable_or_opt=True,
+            max_segment_len=3,
+            allow_wrapping_or_opt=False,
+            metric=DistanceMetric.TSPLIB_EUC_2D,
+        )
+
+    @classmethod
+    def full_local(cls) -> "SearchConfig":
+        return cls(
+            candidate_k=None,
+            enable_2opt=True,
+            enable_or_opt=True,
+            max_segment_len=3,
+            allow_wrapping_or_opt=False,
+            metric=DistanceMetric.TSPLIB_EUC_2D,
+        )
+
+    @classmethod
+    def insertion_only(
+        cls, metric: DistanceMetric = DistanceMetric.TSPLIB_EUC_2D
+    ) -> "SearchConfig":
+        return cls(
+            candidate_k=None,
+            enable_2opt=False,
+            enable_or_opt=False,
+            max_segment_len=0,
+            allow_wrapping_or_opt=False,
+            metric=metric,
+        )
+
+    @classmethod
+    def two_opt_only(
+        cls,
+        candidate_k: int | None = None,
+        metric: DistanceMetric = DistanceMetric.TSPLIB_EUC_2D,
+    ) -> "SearchConfig":
+        return cls(
+            candidate_k=candidate_k,
+            enable_2opt=True,
+            enable_or_opt=False,
+            max_segment_len=0,
+            allow_wrapping_or_opt=False,
+            metric=metric,
+        )
+
+    @classmethod
+    def or_opt_only(
+        cls,
+        candidate_k: int | None = None,
+        max_segment_len: int = 3,
+        allow_wrapping_or_opt: bool = True,
+        metric: DistanceMetric = DistanceMetric.TSPLIB_EUC_2D,
+    ) -> "SearchConfig":
+        return cls(
+            candidate_k=candidate_k,
+            enable_2opt=False,
+            enable_or_opt=True,
+            max_segment_len=max_segment_len,
+            allow_wrapping_or_opt=allow_wrapping_or_opt,
+            metric=metric,
+        )
+
+    @classmethod
+    def combined_full(
+        cls,
+        max_segment_len: int = 3,
+        allow_wrapping_or_opt: bool = True,
+        metric: DistanceMetric = DistanceMetric.TSPLIB_EUC_2D,
+    ) -> "SearchConfig":
+        return cls(
+            candidate_k=None,
+            enable_2opt=True,
+            enable_or_opt=True,
+            max_segment_len=max_segment_len,
+            allow_wrapping_or_opt=allow_wrapping_or_opt,
+            metric=metric,
+        )
+
+
+@dataclass
+class IspChiResult:
+    route: list[Point]
+    tour: list[int]
+    len_init: float
+    len_2opt: float
+    len_final: float
+    time_dist_ms: float
+    time_init_ms: float
+    time_cand_ms: float
+    time_2opt_ms: float
+    time_oropt_ms: float
+    algorithm_runtime_ms: float
+    total_runtime_ms: float
+    swaps: int
+    relocations: int
+    two_opt_evaluations: int
+    or_opt_evaluations: int
+
+
+@dataclass
+class BenchmarkRecord:
+    instance: str
+    algorithm: str
+    dimension: int
+    optimal_length: float
+    initial_length: float
+    final_length: float
+    gap_percent: float
+    algorithm_runtime_ms: float
+    total_runtime_ms: float
+    swaps: int
+    relocations: int
+    two_opt_evaluations: int
+    or_opt_evaluations: int
+
+    @classmethod
+    def from_result(
+        cls,
+        instance: str,
+        algorithm: str,
+        optimal_length: float,
+        res: IspChiResult,
+    ) -> "BenchmarkRecord":
+        gap_percent = (
+            100.0 * (res.len_final - optimal_length) / optimal_length
+            if optimal_length > 0.0
+            else math.nan
+        )
+        return cls(
+            instance=instance,
+            algorithm=algorithm,
+            dimension=len(res.tour),
+            optimal_length=optimal_length,
+            initial_length=res.len_init,
+            final_length=res.len_final,
+            gap_percent=gap_percent,
+            algorithm_runtime_ms=res.algorithm_runtime_ms,
+            total_runtime_ms=res.total_runtime_ms,
+            swaps=res.swaps,
+            relocations=res.relocations,
+            two_opt_evaluations=res.two_opt_evaluations,
+            or_opt_evaluations=res.or_opt_evaluations,
+        )
+
+
+@dataclass
+class BenchmarkSummary:
+    instance: str
+    algorithm: str
+    dimension: int
+    runs: int
+    optimal_length: float
+    best_length: float
+    mean_length: float
+    std_dev_length: float
+    best_gap_percent: float
+    mean_gap_percent: float
+    min_runtime_ms: float
+    median_runtime_ms: float
+    mean_runtime_ms: float
+    std_dev_runtime_ms: float
+
+
+@dataclass
+class TsplibInstance:
+    name: str
+    tsp_type: str | None
+    dimension: int
+    edge_weight_type: str
+    points: list[Point]
+    optimal_length: float | None
+
+
+def known_tsplib_optimum(name: str) -> float | None:
+    return {
+        "kroa100": 21282.0,
+        "ch150": 6528.0,
+        "pr76": 108159.0,
+    }.get(name.strip().lower())
+
+
+def load_optima_csv(path: str | Path) -> dict[str, float]:
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Optima CSV not found: {p}")
+
+    optima: dict[str, float] = {}
+    with p.open("r", encoding="utf-8") as fh:
+        for line_idx, raw in enumerate(fh, start=1):
+            line = raw.strip()
+            if not line:
+                continue
+            if line_idx == 1 and line.lower().startswith("instance,"):
+                continue
+            if "," not in line:
+                raise ValueError(f"Invalid optima CSV line {line_idx}: '{line}'")
+            inst, val_str = line.split(",", 1)
+            val = float(val_str.strip())
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"Invalid optimal value on line {line_idx}: {val}")
+            optima[inst.strip().lower()] = val
+    return optima
+
+
+def parse_tsplib_file(path: str | Path) -> TsplibInstance:
+    p = Path(path)
+    content = p.read_text(encoding="utf-8")
+
+    name = p.stem
+    tsp_type: str | None = None
+    dimension: int | None = None
+    edge_weight_type = ""
+    coords: list[tuple[int, float, float]] = []
+    in_coords = False
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line == "EOF":
+            break
+        if line == "NODE_COORD_SECTION":
+            in_coords = True
+            continue
+        if in_coords:
+            if line.endswith("SECTION"):
+                break
+            parts = line.split()
+            if len(parts) != 3:
+                raise ValueError(
+                    f"Malformed coordinate line '{line}' in '{name}'; expected '<id> <x> <y>'."
+                )
+            node_id = int(parts[0])
+            x = float(parts[1])
+            y = float(parts[2])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise ValueError(f"Non-finite coordinate for node {node_id} in '{name}'.")
+            coords.append((node_id, x, y))
+            continue
+
+        if ":" in line:
+            key, val = line.split(":", 1)
+            k = key.strip().upper()
+            v = val.strip()
+            if k == "NAME":
+                name = v
+            elif k == "TYPE":
+                tsp_type = v.upper()
+            elif k == "DIMENSION":
+                dimension = int(v)
+            elif k == "EDGE_WEIGHT_TYPE":
+                edge_weight_type = v.upper()
+
+    if tsp_type is not None and tsp_type != "TSP":
+        raise ValueError(f"Unsupported TSPLIB TYPE '{tsp_type}' for '{name}'; expected TSP.")
+
+    if edge_weight_type != "EUC_2D":
+        raise ValueError(
+            f"Unsupported EDGE_WEIGHT_TYPE '{edge_weight_type}' for '{name}'; expected EUC_2D."
+        )
+
+    if not coords:
+        raise ValueError(f"No coordinates found in TSPLIB file '{name}'.")
+
+    if dimension is None:
+        raise ValueError(f"Missing DIMENSION in TSPLIB file '{name}'.")
+    if dimension < 3:
+        raise ValueError(f"Invalid DIMENSION {dimension} (< 3) in '{name}'.")
+    if len(coords) != dimension:
+        raise ValueError(
+            f"NODE_COORD_SECTION count ({len(coords)}) != DIMENSION ({dimension}) in '{name}'."
+        )
+
+    coords.sort(key=lambda item: item[0])
+    seen_ids = [False] * (dimension + 1)
+    points: list[Point] = []
+    for node_id, x, y in coords:
+        if node_id <= 0 or node_id > dimension:
+            raise ValueError(
+                f"Out-of-range node ID {node_id} in '{name}' (expected 1..={dimension})."
+            )
+        if seen_ids[node_id]:
+            raise ValueError(f"Duplicate node ID {node_id} in '{name}'.")
+        seen_ids[node_id] = True
+        points.append((x, y))
+
+    return TsplibInstance(
+        name=name,
+        tsp_type=tsp_type,
+        dimension=dimension,
+        edge_weight_type=edge_weight_type,
+        points=points,
+        optimal_length=known_tsplib_optimum(name),
+    )
+
+
+def edge_weight(a: Point, b: Point, metric: DistanceMetric) -> float:
+    d = math.hypot(a[0] - b[0], a[1] - b[1])
+    if metric == DistanceMetric.TSPLIB_EUC_2D:
+        return math.floor(d + 0.5)
+    return d
+
+
+def build_distance_matrix(
+    points: Sequence[Point], metric: DistanceMetric = DistanceMetric.TSPLIB_EUC_2D
+) -> list[list[float]]:
     n = len(points)
     mat = [[0.0] * n for _ in range(n)]
-
     for i in range(n):
         row_i = mat[i]
         pi = points[i]
         for j in range(i + 1, n):
-            d = math.dist(pi, points[j])
-            row_i[j] = d
-            mat[j][i] = d
-
+            w = edge_weight(pi, points[j], metric)
+            row_i[j] = w
+            mat[j][i] = w
     return mat
 
 
+def validate_distance_matrix(dist: Sequence[Sequence[float]], n: int) -> None:
+    if len(dist) != n:
+        raise ValueError(f"Distance matrix row count {len(dist)} != {n}.")
+    for i in range(n):
+        if len(dist[i]) != n:
+            raise ValueError(f"Distance matrix row {i} length {len(dist[i])} != {n}.")
+        for j in range(n):
+            d_ij = dist[i][j]
+            d_ji = dist[j][i]
+            if not (math.isfinite(d_ij) and math.isfinite(d_ji)):
+                raise ValueError(f"Non-finite distance entry at ({i}, {j}).")
+            if abs(d_ij - d_ji) > TOL:
+                raise ValueError(
+                    f"Asymmetric distance matrix at ({i}, {j}): {d_ij} vs {d_ji}."
+                )
+
+
 def strict_segment_perp(p: Point, a: Point, b: Point) -> float | None:
-    """
-    Perpendicular distance from point p to segment AB, returning None if the
-    orthogonal projection falls strictly outside [0, 1].
-    """
-    ax, ay = a
-    bx, by = b
-    px, py = p
+    dx = b[0] - a[0]
+    dy = b[1] - a[1]
+    len_sq = dx * dx + dy * dy
 
-    dx = bx - ax
-    dy = by - ay
-    length_sq = dx * dx + dy * dy
+    if len_sq <= EPS * EPS:
+        return math.hypot(p[0] - a[0], p[1] - a[1])
 
-    if length_sq <= EPS * EPS:
-        return math.dist(p, a)
-
-    t = ((px - ax) * dx + (py - ay) * dy) / length_sq
+    t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq
     if t < 0.0 or t > 1.0:
         return None
 
-    proj_x = ax + t * dx
-    proj_y = ay + t * dy
-    return math.hypot(px - proj_x, py - proj_y)
+    proj_x = a[0] + t * dx
+    proj_y = a[1] + t * dy
+    return math.hypot(p[0] - proj_x, p[1] - proj_y)
 
 
 def convex_hull_indices(points: Sequence[Point]) -> list[int]:
-    """
-    Return counter-clockwise convex hull vertex indices using Monotone Chain.
-    Tie-breaking by vertex index ensures deterministic, collision-free behavior
-    even if duplicate coordinates exist.
-    """
     n = len(points)
+    if n == 0:
+        return []
     if n <= 2:
         return list(range(n))
+    if all(pt == points[0] for pt in points):
+        return [0]
 
-    indexed = sorted(
-        range(n),
-        key=lambda idx: (points[idx][0], points[idx][1], idx),
-    )
+    indexed = sorted(range(n), key=lambda idx: (points[idx][0], points[idx][1], idx))
 
-    def cross(o_idx: int, a_idx: int, b_idx: int) -> float:
-        ox, oy = points[o_idx]
-        ax, ay = points[a_idx]
-        bx, by = points[b_idx]
-        return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+    def cross(o: int, a: int, b: int) -> float:
+        return (points[a][0] - points[o][0]) * (points[b][1] - points[o][1]) - (
+            points[a][1] - points[o][1]
+        ) * (points[b][0] - points[o][0])
 
     lower: list[int] = []
     for idx in indexed:
@@ -83,130 +435,168 @@ def convex_hull_indices(points: Sequence[Point]) -> list[int]:
         upper.append(idx)
 
     hull = lower[:-1] + upper[:-1]
-
-    # Fallback for collinear point sets where hull has < 3 vertices
-    if len(hull) < 3:
-        hull_set = set(hull)
-        for idx in indexed:
-            if idx not in hull_set:
-                hull.append(idx)
-                hull_set.add(idx)
-            if len(hull) == 3:
-                break
-
-    return hull
+    return hull if hull else [indexed[0]]
 
 
-def top_two_edges(edge_distances: dict[int, float]) -> tuple[int, int]:
-    """Return the two edge IDs with the smallest perpendicular distances."""
-    first_id = -1
-    second_id = -1
+def _top_two_edges(edge_perp_pairs: list[tuple[int, float]]) -> tuple[int | None, int | None]:
+    first_id: int | None = None
+    second_id: int | None = None
     first_dist = math.inf
     second_dist = math.inf
 
-    for edge_id, distance in edge_distances.items():
-        if distance < first_dist:
+    for edge_id, distance in edge_perp_pairs:
+        if distance < first_dist - EPS or (
+            abs(distance - first_dist) <= EPS
+            and edge_id < (first_id if first_id is not None else math.inf)
+        ):
             second_id = first_id
             second_dist = first_dist
             first_id = edge_id
             first_dist = distance
-        elif distance < second_dist:
+        elif distance < second_dist - EPS or (
+            abs(distance - second_dist) <= EPS
+            and edge_id < (second_id if second_id is not None else math.inf)
+        ):
             second_id = edge_id
             second_dist = distance
 
     return first_id, second_id
 
 
-def build_initial_edges(hull: list[int]) -> tuple[dict[int, tuple[int, int]], int]:
-    """Create directed edges around the initial convex hull."""
-    edges: dict[int, tuple[int, int]] = {}
-    m = len(hull)
-    for edge_id in range(m):
-        u = hull[edge_id]
-        v = hull[(edge_id + 1) % m]
-        edges[edge_id] = (u, v)
-    return edges, m
+def _is_better_candidate(
+    detour: float,
+    p: int,
+    edge_id: int,
+    best_cost: float,
+    best_point: int | None,
+    best_edge_id: int,
+) -> bool:
+    if detour < best_cost - EPS:
+        return True
+    if abs(detour - best_cost) <= EPS:
+        best_p = best_point if best_point is not None else math.inf
+        return (p, edge_id) < (best_p, best_edge_id)
+    return False
 
 
 def isp_chi_insertion(
     points: Sequence[Point],
-    dist: list[list[float]],
-    hull: list[int],
+    dist: Sequence[Sequence[float]],
+    hull: Sequence[int],
 ) -> list[int]:
-    """
-    ISP-CHI Insertion with Global Min-Detour Selection:
-    At each iteration, evaluate the top-2 perpendicular-projection candidate
-    edges (or all edges if no orthogonal projection exists) for every remaining
-    vertex, and globally select the (point, edge) pair minimizing the exact
-    insertion detour: d(u, p) + d(p, v) - d(u, v).
-    """
-    hull_set = set(hull)
-    remaining = [i for i in range(len(points)) if i not in hull_set]
+    n = len(points)
+    if n == 0:
+        return []
 
-    edges, next_edge_id = build_initial_edges(hull)
-    edge_candidates: dict[int, dict[int, float]] = {p: {} for p in remaining}
+    in_hull = [False] * n
+    for h in hull:
+        in_hull[h] = True
+    remaining = [i for i in range(n) if not in_hull[i]]
 
-    for edge_id, (u, v) in edges.items():
-        a = points[u]
-        b = points[v]
-        for p in remaining:
-            perp = strict_segment_perp(points[p], a, b)
-            if perp is not None:
-                edge_candidates[p][edge_id] = perp
+    edges: list[tuple[int, int] | None] = []
+    active_edge_ids: list[int] = []
+    active_edge_pos: list[int | None] = []
+
+    def push_active_edge(u: int, v: int) -> int:
+        edge_id = len(edges)
+        edges.append((u, v))
+        pos = len(active_edge_ids)
+        active_edge_ids.append(edge_id)
+        active_edge_pos.append(pos)
+        return edge_id
+
+    def remove_active_edge(edge_id: int) -> tuple[int, int]:
+        edge_pair = edges[edge_id]
+        pos = active_edge_pos[edge_id]
+        if edge_pair is None or pos is None:
+            raise RuntimeError(f"Edge {edge_id} is not active.")
+        edges[edge_id] = None
+        active_edge_pos[edge_id] = None
+
+        last_id = active_edge_ids.pop()
+        if pos < len(active_edge_ids):
+            active_edge_ids[pos] = last_id
+            active_edge_pos[last_id] = pos
+        return edge_pair
+
+    m = len(hull)
+    for i in range(m):
+        push_active_edge(hull[i], hull[(i + 1) % m])
+
+    edge_candidates: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    for edge_id in active_edge_ids:
+        edge_pair = edges[edge_id]
+        if edge_pair is not None:
+            u, v = edge_pair
+            a, b = points[u], points[v]
+            for p in remaining:
+                perp = strict_segment_perp(points[p], a, b)
+                if perp is not None:
+                    edge_candidates[p].append((edge_id, perp))
 
     while remaining:
-        best_point = -1
-        best_edge_id = -1
+        best_point: int | None = None
+        best_rem_pos = 0
+        best_edge_id = 10**18
         best_cost = math.inf
 
-        for p in remaining:
+        for rem_pos, p in enumerate(remaining):
             candidates = edge_candidates[p]
-            if not candidates:
-                candidate_edge_ids = list(edges.keys())
-            else:
-                e1, e2 = top_two_edges(candidates)
-                candidate_edge_ids = [e for e in (e1, e2) if e != -1]
-
             row_p = dist[p]
-            for edge_id in candidate_edge_ids:
-                u, v = edges[edge_id]
+
+            if not candidates:
+                eval_edges = active_edge_ids
+            else:
+                e1, e2 = _top_two_edges(candidates)
+                eval_edges = sorted({e for e in (e1, e2) if e is not None})
+
+            for edge_id in eval_edges:
+                edge_pair = edges[edge_id]
+                if edge_pair is None:
+                    continue
+                u, v = edge_pair
                 detour = row_p[u] + row_p[v] - dist[u][v]
-                if detour < best_cost:
+                if _is_better_candidate(
+                    detour, p, edge_id, best_cost, best_point, best_edge_id
+                ):
                     best_cost = detour
                     best_point = p
+                    best_rem_pos = rem_pos
                     best_edge_id = edge_id
 
-        if best_point == -1:
+        if best_point is None:
             raise RuntimeError("No valid insertion candidate found.")
 
-        u, v = edges.pop(best_edge_id)
-        upper_id = next_edge_id
-        lower_id = next_edge_id + 1
-        next_edge_id += 2
+        u, v = remove_active_edge(best_edge_id)
+        upper_id = push_active_edge(u, best_point)
+        lower_id = push_active_edge(best_point, v)
 
-        edges[upper_id] = (u, best_point)
-        edges[lower_id] = (best_point, v)
-
-        remaining.remove(best_point)
-        edge_candidates.pop(best_point, None)
+        last_rem = remaining.pop()
+        if best_rem_pos < len(remaining):
+            remaining[best_rem_pos] = last_rem
+        edge_candidates[best_point].clear()
 
         p_u = points[u]
         p_best = points[best_point]
         p_v = points[v]
 
         for p in remaining:
-            candidates = edge_candidates[p]
-            candidates.pop(best_edge_id, None)
+            cand = edge_candidates[p]
+            cand[:] = [item for item in cand if item[0] != best_edge_id]
 
             perp_upper = strict_segment_perp(points[p], p_u, p_best)
             if perp_upper is not None:
-                candidates[upper_id] = perp_upper
+                cand.append((upper_id, perp_upper))
 
             perp_lower = strict_segment_perp(points[p], p_best, p_v)
             if perp_lower is not None:
-                candidates[lower_id] = perp_lower
+                cand.append((lower_id, perp_lower))
 
-    successor = {u: v for u, v in edges.values()}
+    successor = [0] * n
+    for edge_pair in edges:
+        if edge_pair is not None:
+            successor[edge_pair[0]] = edge_pair[1]
+
     start = hull[0]
     tour = [start]
     curr = successor[start]
@@ -217,38 +607,48 @@ def isp_chi_insertion(
     return tour
 
 
-def tour_length(tour: list[int], dist: list[list[float]]) -> float:
-    """Compute total closed tour length."""
+def tour_length(tour: Sequence[int], dist: Sequence[Sequence[float]]) -> float:
     n = len(tour)
+    if n == 0:
+        return 0.0
     return sum(dist[tour[i]][tour[(i + 1) % n]] for i in range(n))
 
 
+def route_length(
+    route: Sequence[Point], metric: DistanceMetric = DistanceMetric.TSPLIB_EUC_2D
+) -> float:
+    if len(route) < 2:
+        return 0.0
+    return sum(edge_weight(route[i], route[i + 1], metric) for i in range(len(route) - 1))
+
+
 def build_neighbor_candidates(
-    n: int,
-    dist: list[list[float]],
-    k: int = 15,
+    n: int, dist: Sequence[Sequence[float]], k: int
 ) -> list[list[int]]:
-    """Precompute k nearest neighbor indices for each vertex index."""
+    if k <= 0 or n <= 1:
+        return [[] for _ in range(n)]
     candidates: list[list[int]] = []
     for i in range(n):
         row = dist[i]
-        neighbors = sorted(
-            (j for j in range(n) if j != i),
-            key=lambda j: (row[j], j),
-        )
+        neighbors = sorted((j for j in range(n) if j != i), key=lambda j: (row[j], j))
         candidates.append(neighbors[:k])
     return candidates
 
 
 def two_opt(
     tour: list[int],
-    dist: list[list[float]],
-    neighbor_candidates: list[list[int]] | None = None,
-) -> tuple[list[int], int]:
-    """Index-based 2-Opt local search with candidate-list acceleration."""
+    dist: Sequence[Sequence[float]],
+    neighbor_candidates: Sequence[Sequence[int]] | None = None,
+) -> tuple[int, int]:
     n = len(tour)
+    if n < 4:
+        return 0, 0
+    validate_distance_matrix(dist, n)
+
     swaps = 0
+    evaluations = 0
     improved = True
+
     position = [0] * n
     for idx, node in enumerate(tour):
         position[node] = idx
@@ -260,19 +660,17 @@ def two_opt(
             b = tour[(i + 1) % n]
             removed_ab = dist[a][b]
 
-            if neighbor_candidates is None:
-                js = range(i + 2, n)
-            else:
-                js = sorted(
-                    position[c]
-                    for c in neighbor_candidates[a]
-                    if c != b and position[c] > i + 1
-                )
-
-            for j in js:
+            cand_iter = (
+                neighbor_candidates[a] if neighbor_candidates is not None else tour[i + 2 : n]
+            )
+            for c in cand_iter:
+                j = position[c]
+                if c == b or j <= i + 1:
+                    continue
                 if i == 0 and j == n - 1:
                     continue
-                c = tour[j]
+
+                evaluations += 1
                 d = tour[(j + 1) % n]
                 delta = dist[a][c] + dist[b][d] - removed_ab - dist[c][d]
                 if delta < -EPS:
@@ -284,41 +682,44 @@ def two_opt(
                     b = tour[i + 1]
                     removed_ab = dist[a][b]
 
-    return tour, swaps
+    return swaps, evaluations
 
 
-def full_or_opt(
+def _or_opt_non_wrapping_pass(
     tour: list[int],
-    dist: list[list[float]],
-    neighbor_candidates: list[list[int]] | None = None,
-    max_segment_len: int = 3,
-) -> tuple[list[int], int]:
-    """
-    Full Or-Opt local search relocating chains of length k in {1, 2, ..., max_segment_len}.
-    Evaluates both forward and reversed chain orientations for k >= 2.
-    """
+    dist: Sequence[Sequence[float]],
+    neighbor_candidates: Sequence[Sequence[int]] | None,
+    max_segment_len: int,
+) -> tuple[int, int]:
     n = len(tour)
-    if n < 4:
-        return tour, 0
+    if n < 4 or max_segment_len <= 0:
+        return 0, 0
 
     relocations = 0
+    evaluations = 0
     improved = True
+
     position = [0] * n
     for idx, node in enumerate(tour):
         position[node] = idx
 
+    max_k = min(max_segment_len, n - 2)
+    in_segment = [False] * n
+    target_seen = [False] * n
+    target_nodes: list[int] = []
+    remaining_tour: list[int] = []
+
     while improved:
         improved = False
 
-        for seg_len in range(1, min(max_segment_len, n - 2) + 1):
+        for seg_len in range(1, max_k + 1):
             i = 0
-            while i < n:
-                # Extract cyclic segment indices [i, i+1, ..., i+seg_len-1]
-                seg_indices = [(i + offset) % n for offset in range(seg_len)]
-                seg_nodes = [tour[idx] for idx in seg_indices]
-                seg_set = set(seg_indices)
+            while i + seg_len <= n:
+                for idx in range(n):
+                    in_segment[idx] = i <= idx < i + seg_len
 
-                prev_idx = (i - 1) % n
+                seg_nodes = tour[i : i + seg_len]
+                prev_idx = (i + n - 1) % n
                 next_idx = (i + seg_len) % n
                 prev_node = tour[prev_idx]
                 next_node = tour[next_idx]
@@ -326,7 +727,6 @@ def full_or_opt(
                 first_node = seg_nodes[0]
                 last_node = seg_nodes[-1]
 
-                # Internal chain cost cancels out when forward; track endpoints
                 removal_gain = (
                     dist[prev_node][first_node]
                     + dist[last_node][next_node]
@@ -334,56 +734,61 @@ def full_or_opt(
                 )
 
                 best_delta = -EPS
-                best_target_after_node = -1
+                best_target_after: int | None = None
                 best_reverse = False
 
-                if neighbor_candidates is None:
-                    target_nodes = [
-                        tour[j] for j in range(n) if j not in seg_set and j != prev_idx
-                    ]
-                else:
-                    cand_set = set()
+                for idx in range(n):
+                    target_seen[idx] = False
+                target_nodes.clear()
+
+                def consider_target(a: int) -> None:
+                    j = position[a]
+                    next_after_j = (j + 1) % n
+                    if in_segment[j] or j == prev_idx or in_segment[next_after_j]:
+                        return
+                    if not target_seen[a]:
+                        target_seen[a] = True
+                        target_nodes.append(a)
+
+                if neighbor_candidates is not None:
                     for endpoint in (first_node, last_node):
                         for nbr in neighbor_candidates[endpoint]:
-                            nbr_pos = position[nbr]
-                            if nbr_pos not in seg_set and nbr_pos != prev_idx:
-                                cand_set.add(nbr)
-                    target_nodes = list(cand_set)
+                            consider_target(nbr)
+                else:
+                    for node in tour:
+                        consider_target(node)
 
                 for a in target_nodes:
                     j = position[a]
                     b = tour[(j + 1) % n]
                     removed_ab = dist[a][b]
 
-                    # 1. Forward orientation: a -> first_node ... last_node -> b
+                    evaluations += 1
                     ins_fwd = dist[a][first_node] + dist[last_node][b] - removed_ab
                     delta_fwd = ins_fwd - removal_gain
                     if delta_fwd < best_delta:
                         best_delta = delta_fwd
-                        best_target_after_node = a
+                        best_target_after = a
                         best_reverse = False
 
-                    # 2. Reversed orientation (for seg_len >= 2): a -> last_node ... first_node -> b
                     if seg_len >= 2:
+                        evaluations += 1
                         ins_rev = dist[a][last_node] + dist[first_node][b] - removed_ab
                         delta_rev = ins_rev - removal_gain
                         if delta_rev < best_delta:
                             best_delta = delta_rev
-                            best_target_after_node = a
+                            best_target_after = a
                             best_reverse = True
 
-                if best_target_after_node != -1:
-                    # Remove segment nodes cleanly by index
-                    remaining_tour = [
-                        tour[idx] for idx in range(n) if idx not in seg_set
-                    ]
-                    insert_pos = remaining_tour.index(best_target_after_node) + 1
-                    moved_chain = list(reversed(seg_nodes)) if best_reverse else seg_nodes
-                    tour[:] = (
-                        remaining_tour[:insert_pos]
-                        + moved_chain
-                        + remaining_tour[insert_pos:]
-                    )
+                if best_target_after is not None:
+                    chain = list(reversed(seg_nodes)) if best_reverse else list(seg_nodes)
+                    remaining_tour.clear()
+                    remaining_tour.extend(tour[:i])
+                    remaining_tour.extend(tour[i + seg_len :])
+
+                    insert_pos = remaining_tour.index(best_target_after) + 1
+                    remaining_tour[insert_pos:insert_pos] = chain
+                    tour[:] = remaining_tour
 
                     for idx, node in enumerate(tour):
                         position[node] = idx
@@ -393,107 +798,227 @@ def full_or_opt(
                 else:
                     i += 1
 
-    return tour, relocations
+    return relocations, evaluations
+
+
+def full_or_opt(
+    tour: list[int],
+    dist: Sequence[Sequence[float]],
+    neighbor_candidates: Sequence[Sequence[int]] | None = None,
+    max_segment_len: int = 3,
+    allow_wrapping: bool = False,
+) -> tuple[int, int]:
+    n = len(tour)
+    if n < 4 or max_segment_len <= 0:
+        return 0, 0
+    validate_distance_matrix(dist, n)
+
+    if not allow_wrapping:
+        return _or_opt_non_wrapping_pass(tour, dist, neighbor_candidates, max_segment_len)
+
+    total_relocations = 0
+    total_evaluations = 0
+
+    while True:
+        pass_moves = 0
+        for shift in range(n):
+            if shift > 0:
+                first = tour.pop(0)
+                tour.append(first)
+            moves, evals = _or_opt_non_wrapping_pass(
+                tour, dist, neighbor_candidates, max_segment_len
+            )
+            pass_moves += moves
+            total_evaluations += evals
+        total_relocations += pass_moves
+        if pass_moves == 0:
+            break
+
+    return total_relocations, total_evaluations
 
 
 def validate_input(points: Sequence[Point], allow_duplicates: bool = True) -> None:
-    """Validate coordinate dimensions and finiteness."""
     if len(points) < 3:
         raise ValueError("ISP-CHI requires at least three points.")
-
-    for index, point in enumerate(points):
-        if len(point) != 2:
-            raise ValueError(f"Point {index} must have exactly two coordinates.")
-        if not all(math.isfinite(value) for value in point):
-            raise ValueError(f"Point {index} contains a non-finite coordinate.")
-
+    for idx, pt in enumerate(points):
+        if len(pt) != 2 or not (math.isfinite(pt[0]) and math.isfinite(pt[1])):
+            raise ValueError(f"Point {idx} has invalid or non-finite coordinates.")
     if not allow_duplicates and len(set(points)) != len(points):
         raise ValueError("Duplicate coordinates detected while allow_duplicates=False.")
 
 
-def validate_solution(
+def solve_isp_chi_with_config(
     points: Sequence[Point],
-    result: dict,
-    dist: list[list[float]],
-    tour: list[int],
-) -> bool:
-    """Validate tour permutation integrity and monotonic improvement strictly via indices."""
-    n = len(points)
-    route = result["route"]
-
-    if len(route) != n + 1:
-        raise AssertionError(f"Route has {len(route)} entries; expected {n + 1}.")
-    if route[0] != route[-1]:
-        raise AssertionError("Route must begin and end at the same point.")
-    if len(tour) != n or set(tour) != set(range(n)):
-        raise AssertionError("Tour must be a valid permutation of 0..n-1.")
-
-    actual_length = tour_length(tour, dist)
-    if not math.isclose(actual_length, result["len_final"], rel_tol=1e-9, abs_tol=TOL):
-        raise AssertionError(
-            f"Reported final length {result['len_final']} != actual {actual_length}."
-        )
-    if result["len_2opt"] > result["len_init"] + TOL:
-        raise AssertionError("2-Opt increased tour length.")
-    if result["len_final"] > result["len_2opt"] + TOL:
-        raise AssertionError("Full Or-Opt increased tour length.")
-
-    return True
-
-
-def solve_isp_chi(points: Sequence[Point], allow_duplicates: bool = True) -> dict:
-    """
-    Run ISP-CHI v5:
-    1. Collision-free Monotone Chain Convex Hull
-    2. Global Min-Detour Perpendicular-Filtered Insertion
-    3. Candidate-accelerated 2-Opt
-    4. Full Or-Opt (k in {1, 2, 3} with chain reversal)
-    """
-    start_time = time.perf_counter()
+    allow_duplicates: bool = True,
+    config: SearchConfig | None = None,
+) -> IspChiResult:
+    cfg = config if config is not None else SearchConfig.fast()
+    t_start = time.perf_counter()
     validate_input(points, allow_duplicates=allow_duplicates)
 
     n = len(points)
-    dist = build_distance_matrix(points)
+    dist = build_distance_matrix(points, cfg.metric)
+    validate_distance_matrix(dist, n)
+    t_dist = time.perf_counter()
+
     hull = convex_hull_indices(points)
     tour = isp_chi_insertion(points, dist, hull)
-
     t_init = time.perf_counter()
     len_init = tour_length(tour, dist)
 
-    candidates = build_neighbor_candidates(n, dist, k=min(15, n - 1))
+    candidates = (
+        build_neighbor_candidates(n, dist, min(cfg.candidate_k, n - 1))
+        if (cfg.enable_2opt or cfg.enable_or_opt) and cfg.candidate_k is not None
+        else None
+    )
+    t_cand = time.perf_counter()
 
-    tour, swaps = two_opt(tour, dist, candidates)
+    if cfg.enable_2opt:
+        swaps, two_opt_evaluations = two_opt(tour, dist, candidates)
+    else:
+        swaps, two_opt_evaluations = 0, 0
     t_2opt = time.perf_counter()
     len_2opt = tour_length(tour, dist)
 
-    tour, relocations = full_or_opt(tour, dist, candidates, max_segment_len=3)
+    if cfg.enable_or_opt:
+        relocations, or_opt_evaluations = full_or_opt(
+            tour,
+            dist,
+            candidates,
+            max_segment_len=cfg.max_segment_len,
+            allow_wrapping=cfg.allow_wrapping_or_opt,
+        )
+    else:
+        relocations, or_opt_evaluations = 0, 0
     t_final = time.perf_counter()
     len_final = tour_length(tour, dist)
 
-    result = {
-        "route": [points[idx] for idx in tour] + [points[tour[0]]],
-        "tour": tour,
-        "len_init": len_init,
-        "len_2opt": len_2opt,
-        "len_final": len_final,
-        "time_init_ms": (t_init - start_time) * 1000.0,
-        "time_2opt_ms": (t_2opt - t_init) * 1000.0,
-        "time_oropt_ms": (t_final - t_2opt) * 1000.0,
-        "swaps": swaps,
-        "relocations": relocations,
-    }
+    algorithm_runtime_ms = (t_final - t_start) * 1000.0
 
-    validate_solution(points, result, dist, tour)
-    return result
+    if len(tour) != n or len(set(tour)) != n or set(tour) != set(range(n)):
+        raise ValueError("Tour is not a valid permutation of 0..n-1.")
+
+    if len_2opt > len_init + TOL or len_final > len_2opt + TOL:
+        raise ValueError("Local search increased tour length beyond numerical tolerance.")
+
+    route: list[Point] = [points[idx] for idx in tour]
+    route.append(points[tour[0]])
+
+    if len(route) != n + 1 or route[0] != route[-1]:
+        raise ValueError("Route must have n+1 points and start/end at the same coordinate.")
+
+    verified_route_len = route_length(route, cfg.metric)
+    if abs(verified_route_len - len_final) > TOL:
+        raise ValueError(
+            f"Route length mismatch: route_length={verified_route_len} vs len_final={len_final}"
+        )
+
+    total_runtime_ms = (time.perf_counter() - t_start) * 1000.0
+
+    return IspChiResult(
+        route=route,
+        tour=tour,
+        len_init=len_init,
+        len_2opt=len_2opt,
+        len_final=len_final,
+        time_dist_ms=(t_dist - t_start) * 1000.0,
+        time_init_ms=(t_init - t_dist) * 1000.0,
+        time_cand_ms=(t_cand - t_init) * 1000.0,
+        time_2opt_ms=(t_2opt - t_cand) * 1000.0,
+        time_oropt_ms=(t_final - t_2opt) * 1000.0,
+        algorithm_runtime_ms=algorithm_runtime_ms,
+        total_runtime_ms=total_runtime_ms,
+        swaps=swaps,
+        relocations=relocations,
+        two_opt_evaluations=two_opt_evaluations,
+        or_opt_evaluations=or_opt_evaluations,
+    )
+
+
+def solve_isp_chi(points: Sequence[Point], allow_duplicates: bool = True) -> IspChiResult:
+    return solve_isp_chi_with_config(points, allow_duplicates=allow_duplicates, config=SearchConfig.fast())
+
+
+def run_benchmark_series(
+    instance: TsplibInstance,
+    algorithm_name: str,
+    config: SearchConfig,
+    runs: int,
+) -> tuple[list[BenchmarkRecord], BenchmarkSummary]:
+    run_count = max(1, runs)
+    optimal_length = instance.optimal_length if instance.optimal_length is not None else 0.0
+    records: list[BenchmarkRecord] = []
+
+    for _ in range(run_count):
+        res = solve_isp_chi_with_config(instance.points, allow_duplicates=False, config=config)
+        records.append(BenchmarkRecord.from_result(instance.name, algorithm_name, optimal_length, res))
+
+    finals = [r.final_length for r in records]
+    best_length = min(finals)
+    mean_length = statistics.fmean(finals)
+    std_dev_length = statistics.pstdev(finals)
+
+    best_gap_percent = (
+        100.0 * (best_length - optimal_length) / optimal_length if optimal_length > 0.0 else math.nan
+    )
+    mean_gap_percent = (
+        100.0 * (mean_length - optimal_length) / optimal_length if optimal_length > 0.0 else math.nan
+    )
+
+    runtimes = sorted(r.algorithm_runtime_ms for r in records)
+    min_runtime_ms = runtimes[0]
+    median_runtime_ms = statistics.median(runtimes)
+    mean_runtime_ms = statistics.fmean(runtimes)
+    std_dev_runtime_ms = statistics.pstdev(runtimes)
+
+    summary = BenchmarkSummary(
+        instance=instance.name,
+        algorithm=algorithm_name,
+        dimension=len(instance.points),
+        runs=run_count,
+        optimal_length=optimal_length,
+        best_length=best_length,
+        mean_length=mean_length,
+        std_dev_length=std_dev_length,
+        best_gap_percent=best_gap_percent,
+        mean_gap_percent=mean_gap_percent,
+        min_runtime_ms=min_runtime_ms,
+        median_runtime_ms=median_runtime_ms,
+        mean_runtime_ms=mean_runtime_ms,
+        std_dev_runtime_ms=std_dev_runtime_ms,
+    )
+    return records, summary
+
+
+def _escape_csv_field(field: str) -> str:
+    if any(ch in field for ch in (',', '"', "\n", "\r")):
+        return '"' + field.replace('"', '""') + '"'
+    return field
+
+
+def write_records_csv(path: str | Path, records: Sequence[BenchmarkRecord]) -> None:
+    header = (
+        "instance,algorithm,dimension,optimal_length,initial_length,final_length,"
+        "gap_percent,algorithm_runtime_ms,total_runtime_ms,swaps,relocations,"
+        "two_opt_evaluations,or_opt_evaluations\n"
+    )
+    lines = [header]
+    for r in records:
+        lines.append(
+            f"{_escape_csv_field(r.instance)},{_escape_csv_field(r.algorithm)},"
+            f"{r.dimension},{r.optimal_length:.2f},{r.initial_length:.2f},{r.final_length:.2f},"
+            f"{r.gap_percent:.4f},{r.algorithm_runtime_ms:.4f},{r.total_runtime_ms:.4f},"
+            f"{r.swaps},{r.relocations},{r.two_opt_evaluations},{r.or_opt_evaluations}\n"
+        )
+    Path(path).write_text("".join(lines), encoding="utf-8")
 
 
 if __name__ == "__main__":
-    random.seed(42)
-    pts = [(random.uniform(0.0, 100.0), random.uniform(0.0, 100.0)) for _ in range(300)]
-    # Inject a deliberate duplicate coordinate to verify collision-free execution
+    rng = random.Random(42)
+    pts: list[Point] = [(rng.uniform(0.0, 100.0), rng.uniform(0.0, 100.0)) for _ in range(300)]
     pts.append(pts[0])
 
     res = solve_isp_chi(pts, allow_duplicates=True)
-    print(f"1. ISP-CHI Initial: {res['len_init']:.2f} ({res['time_init_ms']:.1f} ms)")
-    print(f"2. After 2-Opt:     {res['len_2opt']:.2f} ({res['time_2opt_ms']:.1f} ms, {res['swaps']} swaps)")
-    print(f"3. After Or-Opt:    {res['len_final']:.2f} ({res['time_oropt_ms']:.1f} ms, {res['relocations']} relocations)")
+    print(f"1. ISP-CHI Initial: {res.len_init:.2f} (dist: {res.time_dist_ms:.2f} ms, init: {res.time_init_ms:.2f} ms)")
+    print(f"2. After 2-Opt:     {res.len_2opt:.2f} (cand: {res.time_cand_ms:.2f} ms, 2opt: {res.time_2opt_ms:.2f} ms, {res.swaps} swaps, {res.two_opt_evaluations} evals)")
+    print(f"3. After Or-Opt:    {res.len_final:.2f} (oropt: {res.time_oropt_ms:.2f} ms, {res.relocations} relocations, {res.or_opt_evaluations} evals)")
