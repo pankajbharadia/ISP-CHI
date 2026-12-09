@@ -1,3 +1,5 @@
+use std::fs;
+use std::path::Path;
 use std::time::Instant;
 
 const EPS: f64 = 1e-9;
@@ -20,7 +22,7 @@ pub struct SearchConfig {
     /// Maximum Or-Opt segment length (0 skips Or-Opt)
     pub max_segment_len: usize,
     /// If false, evaluates non-wrapping segments tour[i..(i+seg_len)];
-    /// if true, rotates through all cyclic offsets so wrapping segments are also tested.
+    /// if true, rotates through all n starting offsets so all cyclic segments are tested.
     pub allow_wrapping_or_opt: bool,
     pub metric: DistanceMetric,
 }
@@ -112,8 +114,11 @@ impl BenchmarkRecord {
         } else {
             f64::NAN
         };
-        let runtime_ms =
-            res.time_dist_ms + res.time_init_ms + res.time_cand_ms + res.time_2opt_ms + res.time_oropt_ms;
+        let runtime_ms = res.time_dist_ms
+            + res.time_init_ms
+            + res.time_cand_ms
+            + res.time_2opt_ms
+            + res.time_oropt_ms;
 
         Self {
             instance: instance.into(),
@@ -128,6 +133,116 @@ impl BenchmarkRecord {
             relocations: res.relocations,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchmarkSummary {
+    pub instance: String,
+    pub algorithm: String,
+    pub dimension: usize,
+    pub runs: usize,
+    pub optimal_length: f64,
+    pub best_length: f64,
+    pub mean_length: f64,
+    pub std_dev_length: f64,
+    pub best_gap_percent: f64,
+    pub mean_gap_percent: f64,
+    pub median_runtime_ms: f64,
+    pub mean_runtime_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TsplibInstance {
+    pub name: String,
+    pub edge_weight_type: String,
+    pub points: Vec<Point>,
+    pub optimal_length: Option<f64>,
+}
+
+pub fn known_tsplib_optimum(name: &str) -> Option<f64> {
+    match name.to_ascii_lowercase().as_str() {
+        "kroa100" => Some(21282.0),
+        "ch150" => Some(6528.0),
+        "pr76" => Some(108159.0),
+        _ => None,
+    }
+}
+
+/// Parse a TSPLIB95 file and verify EDGE_WEIGHT_TYPE (supports EUC_2D).
+pub fn parse_tsplib_file(path: impl AsRef<Path>) -> Result<TsplibInstance, String> {
+    let path = path.as_ref();
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read TSPLIB file {}: {e}", path.display()))?;
+
+    let mut name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let mut edge_weight_type = String::new();
+    let mut coords: Vec<(usize, f64, f64)> = Vec::new();
+    let mut in_coords = false;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line == "EOF" {
+            break;
+        }
+        if line == "NODE_COORD_SECTION" {
+            in_coords = true;
+            continue;
+        }
+        if in_coords {
+            if line.ends_with("SECTION") {
+                break;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                let id = parts[0]
+                    .parse::<usize>()
+                    .map_err(|e| format!("Invalid node ID '{}': {e}", parts[0]))?;
+                let x = parts[1]
+                    .parse::<f64>()
+                    .map_err(|e| format!("Invalid X coord '{}': {e}", parts[1]))?;
+                let y = parts[2]
+                    .parse::<f64>()
+                    .map_err(|e| format!("Invalid Y coord '{}': {e}", parts[2]))?;
+                coords.push((id, x, y));
+            }
+            continue;
+        }
+
+        if let Some((key, val)) = line.split_once(':') {
+            let k = key.trim().to_ascii_uppercase();
+            let v = val.trim().to_string();
+            match k.as_str() {
+                "NAME" => name = v,
+                "EDGE_WEIGHT_TYPE" => edge_weight_type = v.to_ascii_uppercase(),
+                _ => {}
+            }
+        }
+    }
+
+    if edge_weight_type != "EUC_2D" {
+        return Err(format!(
+            "Unsupported EDGE_WEIGHT_TYPE '{}' for instance '{}'; expected EUC_2D.",
+            edge_weight_type, name
+        ));
+    }
+    if coords.is_empty() {
+        return Err(format!("No coordinates found in TSPLIB file '{}'.", name));
+    }
+
+    coords.sort_by_key(|c| c.0);
+    let points: Vec<Point> = coords.into_iter().map(|(_, x, y)| (x, y)).collect();
+    let optimal_length = known_tsplib_optimum(&name);
+
+    Ok(TsplibInstance {
+        name,
+        edge_weight_type,
+        points,
+        optimal_length,
+    })
 }
 
 #[inline]
@@ -179,7 +294,7 @@ pub fn strict_segment_perp(p: Point, a: Point, b: Point) -> Option<f64> {
 
 /// Counter-clockwise convex hull indices via Monotone Chain.
 /// Breaks ties by vertex index to prevent coordinate-collision issues.
-/// Returns a single vertex if all points coincide.
+/// Returns a single vertex index when all points coincide.
 pub fn convex_hull_indices(points: &[Point]) -> Vec<usize> {
     let n = points.len();
     if n == 0 {
@@ -198,6 +313,10 @@ pub fn convex_hull_indices(points: &[Point]) -> Vec<usize> {
             .then_with(|| i.cmp(&j))
     });
 
+    if points.iter().all(|&p| p == points[0]) {
+        return vec![0];
+    }
+
     let cross = |o: usize, a: usize, b: usize| -> f64 {
         (points[a].0 - points[o].0) * (points[b].1 - points[o].1)
             - (points[a].1 - points[o].1) * (points[b].0 - points[o].0)
@@ -205,7 +324,8 @@ pub fn convex_hull_indices(points: &[Point]) -> Vec<usize> {
 
     let mut lower: Vec<usize> = Vec::with_capacity(n);
     for &idx in &indexed {
-        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], idx) <= 0.0 {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], idx) <= 0.0
+        {
             lower.pop();
         }
         lower.push(idx);
@@ -213,7 +333,8 @@ pub fn convex_hull_indices(points: &[Point]) -> Vec<usize> {
 
     let mut upper: Vec<usize> = Vec::with_capacity(n);
     for &idx in indexed.iter().rev() {
-        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], idx) <= 0.0 {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], idx) <= 0.0
+        {
             upper.pop();
         }
         upper.push(idx);
@@ -249,128 +370,4 @@ fn top_two_edges(edge_perp_pairs: &[(usize, f64)]) -> (Option<usize>, Option<usi
             || ((distance - second_dist).abs() <= EPS && edge_id < second_id.unwrap_or(usize::MAX))
         {
             second_id = Some(edge_id);
-            second_dist = distance;
-        }
-    }
 
-    (first_id, second_id)
-}
-
-#[inline]
-fn is_better_candidate(
-    detour: f64,
-    p: usize,
-    edge_id: usize,
-    best_cost: f64,
-    best_point: Option<usize>,
-    best_edge_id: usize,
-) -> bool {
-    detour < best_cost - EPS
-        || ((detour - best_cost).abs() <= EPS
-            && (p, edge_id) < (best_point.unwrap_or(usize::MAX), best_edge_id))
-}
-
-/// ISP-CHI Insertion with deterministic global minimum-detour selection
-/// over top-2 perpendicular candidate edges (or all active edges if none project).
-pub fn isp_chi_insertion(points: &[Point], dist: &[Vec<f64>], hull: &[usize]) -> Vec<usize> {
-    let n = points.len();
-    if n == 0 {
-        return Vec::new();
-    }
-
-    let mut in_hull = vec![false; n];
-    for &h in hull {
-        in_hull[h] = true;
-    }
-    let mut remaining: Vec<usize> = (0..n).filter(|&i| !in_hull[i]).collect();
-
-    let mut edges: Vec<Option<(usize, usize)>> = Vec::with_capacity(2 * n);
-    let mut active_edge_ids: Vec<usize> = Vec::with_capacity(2 * n);
-
-    let m = hull.len();
-    for i in 0..m {
-        let u = hull[i];
-        let v = hull[(i + 1) % m];
-        let edge_id = edges.len();
-        edges.push(Some((u, v)));
-        active_edge_ids.push(edge_id);
-    }
-
-    let mut edge_candidates: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for &edge_id in &active_edge_ids {
-        if let Some((u, v)) = edges[edge_id] {
-            let a = points[u];
-            let b = points[v];
-            for &p in &remaining {
-                if let Some(perp) = strict_segment_perp(points[p], a, b) {
-                    edge_candidates[p].push((edge_id, perp));
-                }
-            }
-        }
-    }
-
-    while !remaining.is_empty() {
-        let mut best_point: Option<usize> = None;
-        let mut best_rem_pos: usize = 0;
-        let mut best_edge_id: usize = usize::MAX;
-        let mut best_cost = f64::INFINITY;
-
-        for (rem_pos, &p) in remaining.iter().enumerate() {
-            let candidates = &edge_candidates[p];
-            let row_p = &dist[p];
-
-            if candidates.is_empty() {
-                for &edge_id in &active_edge_ids {
-                    if let Some((u, v)) = edges[edge_id] {
-                        let detour = row_p[u] + row_p[v] - dist[u][v];
-                        if is_better_candidate(
-                            detour,
-                            p,
-                            edge_id,
-                            best_cost,
-                            best_point,
-                            best_edge_id,
-                        ) {
-                            best_cost = detour;
-                            best_point = Some(p);
-                            best_rem_pos = rem_pos;
-                            best_edge_id = edge_id;
-                        }
-                    }
-                }
-            } else {
-                let (e1, e2) = top_two_edges(candidates);
-                let mut eval_edges: Vec<usize> = [e1, e2].into_iter().flatten().collect();
-                eval_edges.sort_unstable();
-                eval_edges.dedup();
-
-                for edge_id in eval_edges {
-                    if let Some((u, v)) = edges[edge_id] {
-                        let detour = row_p[u] + row_p[v] - dist[u][v];
-                        if is_better_candidate(
-                            detour,
-                            p,
-                            edge_id,
-                            best_cost,
-                            best_point,
-                            best_edge_id,
-                        ) {
-                            best_cost = detour;
-                            best_point = Some(p);
-                            best_rem_pos = rem_pos;
-                            best_edge_id = edge_id;
-                        }
-                    }
-                }
-            }
-        }
-
-        let p_star = best_point.expect("No valid insertion candidate found");
-        let (u, v) = edges[best_edge_id].take().expect("Edge ID missing");
-        active_edge_ids.retain(|&eid| eid != best_edge_id);
-
-        let upper_id = edges.len();
-        edges.push(Some((u, p_star)));
-        let lower_id = edges.len();
-        edges.push(Some((p_star, v)));
-        active_edge_ids.push(upper_id
