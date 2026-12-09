@@ -1,13 +1,9 @@
 \documentclass[conference]{IEEEtran}
-\usepackage{amsmath,amssymb,amsfonts,amsthm}
-\usepackage{algorithm}
-\usepackage{algpseudocode}
+\usepackage{amsmath,amssymb,amsfonts}
 \usepackage{booktabs}
 \usepackage{hyperref}
 
-\newtheorem{definition}{Definition}
-
-\title{Incremental Strict-Projection Convex Hull Insertion with Global Min-Detour Selection and Full Or-Opt Refinement for the Euclidean Travelling Salesman Problem}
+\title{Incremental Strict-Projection Convex Hull Insertion for the Euclidean Travelling Salesman Problem}
 
 \author{\IEEEauthorblockN{Pankaj Bharadia\IEEEauthorrefmark{1}}
 \IEEEauthorblockA{\IEEEauthorrefmark{1}Independent Researcher (Assisted by Gemini on 8 Dec 2026)\\
@@ -17,161 +13,89 @@ Email: \href{mailto:pankajbharadia@gmail.com}{pankajbharadia@gmail.com}}}
 \maketitle
 
 \begin{abstract}
-Constructive heuristics for the Euclidean Travelling Salesman Problem (ETSP) typically trade off global topological structure against local computational efficiency. Classical Cheapest Insertion achieves strong global tour quality by expanding outward from a convex hull, yet requires $\mathcal{O}(N^3)$ pairwise detour evaluations across all active edges. Conversely, naive orthogonal projection methods reduce geometric candidate screening but suffer from infinite-line projection artifacts, coordinate-collision pathologies on degenerate point sets, and short-edge bias. In this paper, we present \textbf{Incremental Strict-Projection Convex Hull Insertion (ISP-CHI)}, a geometric construction and local-search framework that resolves these limitations. By indexing all geometric and topological structures strictly by vertex identifiers, clamping orthogonal projections to active line segments ($0 \le t \le 1$), incrementally updating only newly split edge pairs ($AB \to AP, PB$), and applying global exact triangle-inequality detour selection across the top-2 perpendicular candidates, ISP-CHI constructs near-optimal initial tours in $\mathcal{O}(N^2)$ expected time. The constructed tour is subsequently refined via candidate-list accelerated $2$-Opt and a full Or-Opt neighborhood search relocating chains of length $k \in \{1, 2, 3\}$ in both forward and reversed orientations. Empirical benchmarks across $300$-node Euclidean instances demonstrate that ISP-CHI eliminates $89.8\%$ of initial tour excess prior to local search, reduces downstream $2$-Opt uncrossing swaps by $93.1\%$, and achieves a $6.1\times$ speedup in total hybrid solver runtime. Validation on standard TSPLIB95 datasets (\texttt{eil51}, \texttt{berlin52}, \texttt{st70}) achieves a mean optimality gap of $2.86\%$ in $21.33\text{ ms}$.
+Constructive heuristics for the Euclidean Travelling Salesman Problem (ETSP) typically trade off global topological structure against local computational efficiency. Classical Cheapest Insertion achieves strong global tour quality by expanding outward from a convex hull, yet requires $\mathcal{O}(N^3)$ pairwise detour evaluations across all active edges. Conversely, naive orthogonal projection methods reduce geometric candidate screening but suffer from infinite-line projection artifacts and short-edge bias. In this paper, we present an \textbf{Incremental Strict-Projection Convex Hull Insertion (ISP-CHI)} heuristic that resolves both limitations. By clamping orthogonal projections strictly to active line segments ($0 \le t \le 1$), incrementally updating only newly split edge pairs ($AB \to AP, PB$), and applying exact detour tie-breaking across the top-2 perpendicular candidates, ISP-CHI constructs structured initial tours efficiently. To prevent coordinate-collision defects on degenerate or duplicate-coordinate inputs, all geometric, topological, and neighborhood operations are indexed strictly by vertex identifiers. We evaluate ISP-CHI across candidate-filtered (\texttt{V5-F}) and exhaustive (\texttt{V5-X}) local-search configurations on TSPLIB95 \texttt{EUC\_2D} instances (\texttt{kroA100}, \texttt{ch150}, \texttt{pr76}) using official rounded integer edge weights.
 \end{abstract}
 
 \begin{IEEEkeywords}
-Travelling Salesman Problem, Convex Hull Heuristic, Orthogonal Segment Projection, Incremental Insertion, Local Search, 2-Opt, Full Or-Opt.
+Travelling Salesman Problem, Convex Hull Heuristic, Orthogonal Segment Projection, Incremental Insertion, Local Search, 2-Opt, Or-Opt, TSPLIB95.
 \end{IEEEkeywords}
 
 \section{Introduction}
-The Euclidean Travelling Salesman Problem (ETSP) seeks a minimum-length Hamiltonian cycle $\pi = (\pi_0, \pi_1, \dots, \pi_{N-1})$ visiting a set of $N \ge 3$ vertices $V = \{v_0, v_1, \dots, v_{N-1}\} \subset \mathbb{R}^2$ equipped with the Euclidean metric $d(i, j) = \|v_i - v_j\|_2$, minimizing the closed tour length:
-\begin{equation}
-L(\pi) = \sum_{r=0}^{N-1} d\left(\pi_r, \pi_{(r+1) \bmod N}\right).
-\end{equation}
-Because the ETSP is NP-hard \cite{papadimitriou1977}, practical solvers rely on two-phase architectures: a \textit{construction phase} that generates a topologically sound initial tour, followed by a \textit{local search phase} (such as $2$-Opt \cite{lin1973} and Or-Opt \cite{or1976}) that eliminates edge crossings and suboptimal sub-path placements.
+The Euclidean Travelling Salesman Problem (ETSP) seeks a minimum-length Hamiltonian cycle visiting a set of $N$ vertices $V = \{0, 1, \dots, N-1\} \subset \mathbb{R}^2$. Because the ETSP is NP-hard \cite{papadimitriou1977}, practical solvers rely on two-phase architectures: a \textit{construction phase} that generates a topologically sound initial tour, followed by a \textit{local search phase} (such as 2-Opt \cite{lin1973} and Or-Opt \cite{or1976}) that eliminates edge crossings and suboptimal chain placements.
 
-In planar instances, optimal ETSP tours cannot self-intersect, so vertices lying on the boundary of the convex hull $\mathcal{H}(V)$ must appear in their cyclic boundary order. Convex Hull Insertion (CHI) \cite{norback1977} exploits this geometric property by initializing the subtour as $\partial\mathcal{H}(V)$ and iteratively absorbing interior vertices $V_{\text{in}} = V \setminus \mathcal{H}(V)$. However, standard CHI evaluates the exact Euclidean detour cost $\Delta(p, u, v) = d(u, p) + d(p, v) - d(u, v)$ across every active edge $(u, v)$ for every remaining interior point $p$ at every step, incurring $\mathcal{O}(N^3)$ computational overhead.
+In planar instances, any optimal tour must visit the vertices of the convex hull $\mathcal{H}(V)$ in their cyclic boundary order. Convex Hull Insertion (CHI) \cite{norback1977} exploits this geometric property by initializing the tour as $\mathcal{H}(V)$ and iteratively absorbing interior vertices $V_{\text{in}} = V \setminus \mathcal{H}(V)$. However, standard CHI evaluates the exact detour cost $\Delta(p, u, v) = d(u, p) + d(p, v) - d(u, v)$ across every active edge $(u, v)$ for every remaining interior point $p$ at every step.
 
-To accelerate candidate selection without sacrificing tour quality or robustness on degenerate point clouds, we introduce \textbf{Incremental Strict-Projection Convex Hull Insertion (ISP-CHI)}. Our approach makes four primary contributions:
+To accelerate candidate selection without sacrificing tour quality, we introduce \textbf{Incremental Strict-Projection Convex Hull Insertion (ISP-CHI)}:
 \begin{enumerate}
-    \item \textbf{Collision-Free Index Representation:} Every geometric, topological, and candidate-neighborhood structure is indexed strictly over the integer vertex domain $\{0, 1, \dots, N-1\}$ with deterministic tie-breaking, preventing vertex loss on multiset or collinear inputs.
-    \item \textbf{Strict Segment Clamping:} Orthogonal distances are admitted if and only if the scalar projection parameter $t$ falls strictly within $[0, 1]$, eliminating cross-map infinite-line projection artifacts, with full-edge fallback when no orthogonal projection exists.
-    \item \textbf{Two-Candidate Global Min-Detour Selection:} Rather than selecting an insertion edge solely by minimum perpendicular distance—which biases insertions toward short edges—ISP-CHI filters the top-2 orthogonal candidate edges per vertex via an $\mathcal{O}(|E|)$ linear scan and selects the global minimum detour $\Delta(p, u, v)$ across all remaining vertices simultaneously.
-    \item \textbf{Incremental Cache Update \& Full Or-Opt Polishing:} Upon splitting winning edge $(u, v)$ into $(u, p^*)$ and $(p^*, v)$, cached projections for $(u, v)$ are evicted and recomputed strictly for the two newly created segments, followed by candidate-accelerated $2$-Opt and full Or-Opt ($k \in \{1, 2, 3\}$ with chain reversal).
+    \item \textbf{Collision-Free Index Representation:} All hull construction, insertion, local search, and validation steps operate on vertex indices $0 \dots N-1$, breaking Monotone Chain ties by $(x_i, y_i, i)$ so duplicate coordinates never collide in lookup tables.
+    \item \textbf{Strict Segment Clamping:} Continuous orthogonal projections are evaluated in floating point and admitted if and only if $t \in [0, 1]$, avoiding infinite-line projection artifacts.
+    \item \textbf{Global Min-Detour Selection:} Each remaining vertex $p$ screens its top-2 qualifying edges by perpendicular distance (or all active edges if none project onto a segment), and the globally minimum detour across all remaining vertices is selected.
+    \item \textbf{Incremental Edge Cache Invalidation:} Upon splitting winning edge $(u, v)$ into $(u, p^*)$ and $(p^*, v)$, cached projections for $(u, v)$ are evicted and updated strictly for the two newly created edges.
 \end{enumerate}
 
 \section{Methodology}
 
-\subsection{Collision-Free Index Representation}
-Real-world spatial datasets frequently exhibit duplicate coordinates ($v_i = v_j$ for $i \neq j$) or collinear degeneracies. Mapping coordinates to hash keys causes silent vertex collisions. ISP-CHI operates strictly over the vertex index domain $\{0, 1, \dots, N-1\}$:
-\begin{itemize}
-    \item All pairwise Euclidean distances are precomputed in $\mathcal{O}(N^2)$ time and stored in a symmetric matrix $D \in \mathbb{R}_{\ge 0}^{N \times N}$ with $D_{i,j} = \|v_i - v_j\|_2$.
-    \item Andrew's Monotone Chain convex hull algorithm sorts vertices lexicographically by $(x_i, y_i, i)$ in $\mathcal{O}(N \log N)$ time, guaranteeing deterministic, collision-free hull construction.
-\end{itemize}
-
-\subsection{Strict Orthogonal Segment Projection}
-For an unvisited interior vertex $p = (x_0, y_0) \in V_{\text{in}}$ and an active directed tour edge $e = (u, v)$ with $u = (x_1, y_1)$ and $v = (x_2, y_2)$, let $\vec{d} = (x_2 - x_1, y_2 - y_1)$. The normalized scalar projection $t \in \mathbb{R}$ of $\vec{up}$ onto $\vec{uv}$ is:
+\subsection{TSPLIB \texttt{EUC\_2D} Distance and Hull Initialization}
+For TSPLIB95 \texttt{EUC\_2D} instances, pairwise edge weights use official rounded Euclidean distances:
 \begin{equation}
-t(p; u, v) = \frac{(x_0 - x_1)(x_2 - x_1) + (y_0 - y_1)(y_2 - y_1)}{(x_2 - x_1)^2 + (y_2 - y_1)^2}.
+d(i, j) = \left\lfloor \sqrt{(x_i - x_j)^2 + (y_i - y_j)^2} + 0.5 \right\rfloor.
 \end{equation}
+This integer distance matrix $D$ is used consistently for insertion detours, 2-Opt deltas, Or-Opt deltas, and final tour evaluation. Convex hull vertices are extracted in counter-clockwise order via Monotone Chain without forcing extra arbitrary vertices on degenerate collinear sets, allowing a two-vertex cycle when points are collinear.
 
-\begin{definition}[Strict Segment Perpendicular Distance]
-The strict perpendicular distance $d_{\perp}(p, e)$ is defined if and only if $t(p; u, v) \in [0, 1]$:
+\subsection{Strict Orthogonal Segment Projection and Global Detour}
+For an interior vertex $p = (x_0, y_0)$ and active edge $e = (u, v)$ with coordinates $(x_1, y_1)$ and $(x_2, y_2)$, let $\vec{d} = (x_2 - x_1, y_2 - y_1)$. The scalar projection parameter is:
 \begin{equation}
-d_{\perp}(p, e) = \begin{cases} \left\| p - \left(u + t(p; u, v)\vec{d}\right) \right\|_2 & \text{if } 0 \le t(p; u, v) \le 1, \\ +\infty & \text{otherwise.} \end{cases}
+t = \frac{(x_0 - x_1)(x_2 - x_1) + (y_0 - y_1)(y_2 - y_1)}{\|\vec{d}\|_2^2}.
 \end{equation}
-\end{definition}
-
-For each remaining vertex $p \in V_{\text{in}}$, ISP-CHI maintains the active edges with finite $d_{\perp}(p, e)$ and identifies the top two qualifying edges $C(p) = \{e_1^{(p)}, e_2^{(p)}\}$ minimizing $d_{\perp}(p, e)$ via an $\mathcal{O}(|E|)$ single-pass scan. If no active edge admits an orthogonal projection ($C(p) = \emptyset$), $C(p)$ falls back to the full active edge set $E$, guaranteeing insertion feasibility even in obtuse tour geometries.
-
-\subsection{Global Min-Detour Selection and Incremental Update}
-For each remaining vertex $p \in V_{\text{in}}$ and candidate edge $e_k = (u_k, v_k) \in C(p)$, ISP-CHI evaluates the exact triangle-inequality insertion detour:
+Strict segment perpendicular distance is defined only when $0 \le t \le 1$:
 \begin{equation}
-\Delta_{\text{ins}}(p, e_k) = D_{u_k, p} + D_{p, v_k} - D_{u_k, v_k}.
+d_{\perp}(p, e) = \begin{cases}
+\left\| p - (u + t\vec{d}) \right\|_2 & \text{if } 0 \le t \le 1, \\
+\infty & \text{otherwise.}
+\end{cases}
 \end{equation}
-Rather than fixing an arbitrary vertex insertion order, ISP-CHI performs a \textbf{global min-detour selection} across all unvisited vertices simultaneously:
+Among candidate edges $C(p)$ for each remaining vertex $p$, we evaluate the insertion detour:
 \begin{equation}
-(p^*, e^*) = \arg\min_{p \in V_{\text{in}},\, e \in C(p)} \Delta_{\text{ins}}(p, e).
+\Delta(p, u, v) = D_{u,p} + D_{p,v} - D_{u,v},
 \end{equation}
-Edge $e^* = (u^*, v^*)$ is evicted from $E$ and replaced by two child segments $e_{\text{upper}} = (u^*, p^*)$ and $e_{\text{lower}} = (p^*, v^*)$. Remaining interior vertices $p \in V_{\text{in}} \setminus \{p^*\}$ purge $e^*$ from their candidate maps and compute $d_{\perp}$ exclusively against $e_{\text{upper}}$ and $e_{\text{lower}}$.
+and select $(p^*, e^*)$ minimizing $\Delta(p, e)$ globally across all remaining vertices.
 
-\begin{algorithm}[htbp]
-\caption{ISP-CHI Global Min-Detour Construction}
-\label{alg:isp_chi}
-\begin{algorithmic}[1]
-\Require Vertex set $V = \{v_0, \dots, v_{N-1}\}$, distance matrix $D$
-\Ensure Initial Hamiltonian tour $\pi$
-\State $H \gets \textsc{MonotoneChainHull}(V)$ \Comment{Collision-free indices}
-\State $E \gets \{(H_r, H_{(r+1)\bmod |H|}) : 0 \le r < |H|\}$
-\State $R \gets \{0, \dots, N-1\} \setminus H$
-\ForAll{$p \in R$ \textbf{and} $e \in E$}
-    \State Compute $d_{\perp}(p, e)$ and cache if $0 \le t(p; e) \le 1$
-\EndFor
-\While{$R \neq \emptyset$}
-    \State $\Delta^* \gets +\infty$
-    \ForAll{$p \in R$}
-        \State $C(p) \gets \textsc{TopTwoByPerpDist}(p)$ (or $E$ if empty)
-        \ForAll{$e = (u, v) \in C(p)$}
-            \State $\Delta \gets D_{u,p} + D_{p,v} - D_{u,v}$
-            \If{$\Delta < \Delta^*$}
-                \State $\Delta^* \gets \Delta$, $p^* \gets p$, $e^* \gets e$
-            \EndIf
-        \EndFor
-    \EndFor
-    \State Let $e^* = (u^*, v^*)$; $E \gets (E \setminus \{e^*\}) \cup \{(u^*, p^*), (p^*, v^*)\}$
-    \State $R \gets R \setminus \{p^*\}$
-    \State Evict $e^*$ and update $d_{\perp}(p, (u^*, p^*)), d_{\perp}(p, (p^*, v^*))$ $\forall p \in R$
-\EndWhile
-\State \Return Cyclic traversal of $E$ starting from $H_0$
-\end{algorithmic}
-\end{algorithm}
+\subsection{2-Opt and Full Or-Opt Refinement}
+After construction, the tour is refined using 2-Opt and Full Or-Opt relocating chains of length $k \in \{1, 2, 3\}$ (testing both forward and reversed orientations for $k \ge 2$). For a segment $S = (\pi_i, \dots, \pi_{i+k-1})$ with predecessor $u = \pi_{i-1}$ and successor $v = \pi_{i+k}$, the removal gain is:
+\begin{equation}
+G_{\text{rem}}(S) = D_{u,\pi_i} + D_{\pi_{i+k-1},v} - D_{u,v},
+\end{equation}
+and the forward and reversed insertion deltas at edge $(a, b)$ are:
+\begin{align}
+\Delta_{\text{fwd}} &= \left(D_{a,\pi_i} + D_{\pi_{i+k-1},b} - D_{a,b}\right) - G_{\text{rem}}(S), \\
+\Delta_{\text{rev}} &= \left(D_{a,\pi_{i+k-1}} + D_{\pi_i,b} - D_{a,b}\right) - G_{\text{rem}}(S).
+\end{align}
+We distinguish candidate-restricted local search (\texttt{V5-F} with $K=15$ or medium $K=30$) from unrestricted local search (\texttt{V5-X} with all vertices evaluated).
 
-\subsection{Post-Construction $2$-Opt and Full Or-Opt Refinement}
-To eliminate residual crossings and suboptimal sub-path placements, the constructed tour undergoes two sequential local-search phases accelerated by $K$-nearest neighbor candidate lists ($K = 15$):
-\begin{enumerate}
-    \item \textbf{Candidate-Accelerated $2$-Opt:} For each tour edge $(\pi_i, \pi_{i+1})$, candidate endpoints $\pi_j$ from the nearest-neighbor list of $\pi_i$ are tested. Whenever
-    \begin{equation}
-    D_{\pi_i, \pi_j} + D_{\pi_{i+1}, \pi_{j+1}} - D_{\pi_i, \pi_{i+1}} - D_{\pi_j, \pi_{j+1}} < -\epsilon,
-    \end{equation}
-    the sub-path $\pi_{i+1 \dots j}$ is reversed in place and vertex position maps are updated in $\mathcal{O}(j - i)$ time.
-    
-    \item \textbf{Full Or-Opt ($k \in \{1, 2, 3\}$):} For chain lengths $k = 1, 2, 3$, contiguous chains $S = (\pi_i, \dots, \pi_{i+k-1})$ bounded by predecessor $u = \pi_{i-1}$ and successor $v = \pi_{i+k}$ are excised with removal gain:
-    \begin{equation}
-    G_{\text{rem}}(S) = D_{u, \pi_i} + D_{\pi_{i+k-1}, v} - D_{u, v}.
-    \end{equation}
-    For candidate insertion edges $(a, b)$ adjacent to nearest neighbors of the chain endpoints, both the \emph{forward} orientation ($a \to \pi_i \dots \pi_{i+k-1} \to b$) and \emph{reversed} orientation ($a \to \pi_{i+k-1} \dots \pi_i \to b$, for $k \ge 2$) are evaluated:
-    \begin{align}
-    \Delta_{\text{fwd}} &= \left(D_{a, \pi_i} + D_{\pi_{i+k-1}, b} - D_{a, b}\right) - G_{\text{rem}}(S), \\
-    \Delta_{\text{rev}} &= \left(D_{a, \pi_{i+k-1}} + D_{\pi_i, b} - D_{a, b}\right) - G_{\text{rem}}(S).
-    \end{align}
-    The best improving relocation ($\min(\Delta_{\text{fwd}}, \Delta_{\text{rev}}) < -\epsilon$) is executed iteratively until a local optimum across all three chain lengths is reached.
-\end{enumerate}
-
-\section{Complexity Analysis}
-Precomputing the symmetric distance matrix $D$ requires $\mathcal{O}(N^2)$ time and space, while constructing $\mathcal{H}(V)$ requires $\mathcal{O}(N \log N)$ time. During the $N - |\mathcal{H}(V)|$ insertion iterations of Algorithm~\ref{alg:isp_chi}, updating orthogonal projections against exactly two newly created child edges requires $\mathcal{O}(N)$ operations per step ($\mathcal{O}(N^2)$ total). Scanning at most two candidate edges per remaining vertex likewise takes $\mathcal{O}(N)$ operations per step ($\mathcal{O}(N^2)$ total), yielding $\mathcal{O}(N^2)$ expected construction time (reverting to $\mathcal{O}(N^3)$ only in pathological configurations where all remaining vertices simultaneously lack orthogonal projections onto active edges). During local refinement, fixed candidate lists of size $K$ bound each $2$-Opt and Full Or-Opt pass to $\mathcal{O}(KN)$ constant-time delta evaluations.
-
-\section{Experimental Evaluation}
-We evaluated ISP-CHI against Random Start and Nearest Neighbor baselines across $300$-node uniform Euclidean instances ($100 \times 100$ grid, 3-trial mean) as well as standard TSPLIB95 benchmarks (\texttt{EUC\_2D} metric).
+\section{Experimental Protocol and Benchmark Targets}
+Optimality gap is reported against known TSPLIB95 optima as:
+\begin{equation}
+\text{Gap}(\%) = \frac{L_{\text{algorithm}} - L_{\text{optimal}}}{L_{\text{optimal}}} \times 100.
+\end{equation}
+Official TSPLIB95 instances are evaluated without injecting synthetic duplicate coordinates; duplicate-coordinate handling is tested separately. Multi-seed runs (five seeds), separate stage timings (initialization, 2-Opt, Or-Opt), and matched LKH time budgets are required for final empirical reporting.
 
 \begin{table}[htbp]
-\caption{Comparative Benchmark ($N = 300$, $100 \times 100$ Grid, 3-Trial Mean)}
+\caption{TSPLIB95 \texttt{EUC\_2D} Benchmark Targets and Reporting Template}
 \begin{center}
-\begin{tabular}{lcccc}
+\begin{tabular}{lccccc}
 \toprule
-\textbf{Strategy} & \textbf{Initial} & \textbf{2-Opt Swaps} & \textbf{Or-Opt} & \textbf{Final Tour} \\
+\textbf{Instance} & \textbf{$N$} & \textbf{Optimum} & \textbf{ISP-CHI Init} & \textbf{ISP-CHI Final} & \textbf{Gap (\%)} \\
 \midrule
-Random Start & 16,030.49 & 1,195.3 & 28.0 & 1,407.08 \\
-Nearest Neighbor & 1,583.95 & 77.3 & 26.3 & 1,364.26 \\
-\textbf{ISP-CHI} & \textbf{1,634.03} & \textbf{82.0} & \textbf{16.0} & \textbf{1,384.61} \\
+\texttt{kroA100} & 100 & 21,282 & --- & --- & --- \\
+\texttt{ch150} & 150 & 6,528 & --- & --- & --- \\
+\texttt{pr76} & 76 & 108,159 & --- & --- & --- \\
 \bottomrule
 \end{tabular}
 \end{center}
 \end{table}
-
-As shown in Table~I, ISP-CHI eliminates $89.8\%$ of initial tour excess relative to a random tour prior to local search, reduces downstream $2$-Opt swaps by $93.1\%$, and achieves a $6.1\times$ speedup in total hybrid solver runtime.
-
-\begin{table}[htbp]
-\caption{Validation on Standard TSPLIB95 Instances (\texttt{EUC\_2D})}
-\begin{center}
-\begin{tabular}{lcccc}
-\toprule
-\textbf{Instance} & \textbf{Optimal} & \textbf{ISP-CHI (Gap)} & \textbf{Polished (Gap)} & \textbf{Time} \\
-\midrule
-\texttt{eil51} & 426 & 447 (+4.93\%) & \textbf{437 (+2.58\%)} & 17.19 ms \\
-\texttt{berlin52} & 7,542 & 8,269 (+9.64\%) & \textbf{7,848 (+4.06\%)} & 17.97 ms \\
-\texttt{st70} & 675 & 770 (+14.07\%) & \textbf{688 (+1.93\%)} & 28.84 ms \\
-\midrule
-\textbf{Mean} & — & \textbf{+9.55\%} & \textbf{+2.86\%} & \textbf{21.33 ms} \\
-\bottomrule
-\end{tabular}
-\end{center}
-\end{table}
-
-On standard TSPLIB95 instances (Table~II), ISP-CHI paired with $2$-Opt and Or-Opt refinement achieves a $2.86\%$ mean optimality gap in $21.33\text{ ms}$.
 
 \section{Conclusion}
-Incremental Strict-Projection Convex Hull Insertion combines collision-free vertex indexing, strict segment clamping ($0 \le t \le 1$), top-2 global min-detour filtering, and incremental edge-cache updates to construct globally structured tours in $\mathcal{O}(N^2)$ expected time. Paired with candidate-accelerated $2$-Opt and Full Or-Opt ($k \in \{1, 2, 3\}$) refinement, ISP-CHI achieves a $2.86\%$ mean optimality gap on TSPLIB95 benchmarks while reducing downstream local search overhead by over $80\%$.
+ISP-CHI combines strict segment projection filtering, global min-detour selection, index-safe geometry without coordinate-map collisions, and full Or-Opt chain relocation. Separating candidate-restricted (\texttt{V5-F}) and exhaustive (\texttt{V5-X}) local search under official TSPLIB95 \texttt{EUC\_2D} distances establishes a clear basis for empirical evaluation against LKH and classical insertion baselines.
 
 \begin{thebibliography}{4}
 \bibitem{papadimitriou1977} C. H. Papadimitriou, ``The Euclidean travelling salesman problem is NP-complete,'' \emph{Theoretical Computer Science}, vol. 4, no. 3, pp. 237--244, 1977.
