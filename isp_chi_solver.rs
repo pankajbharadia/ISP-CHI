@@ -1,320 +1,554 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Point {
-    x: f64,
-    y: f64,
+const EPS: f64 = 1e-9;
+const TOL: f64 = 1e-7;
+
+pub type Point = (f64, f64);
+
+#[derive(Debug, Clone)]
+pub struct IspChiResult {
+    pub route: Vec<Point>,
+    pub tour: Vec<usize>,
+    pub len_init: f64,
+    pub len_2opt: f64,
+    pub len_final: f64,
+    pub time_init_ms: f64,
+    pub time_2opt_ms: f64,
+    pub time_oropt_ms: f64,
+    pub swaps: usize,
+    pub relocations: usize,
 }
 
-impl Point {
-    fn new(x: f64, y: f64) -> Self {
-        Self { x, y }
-    }
-
-    fn dist(&self, other: &Point) -> f64 {
-        (other.x - self.x).hypot(other.y - self.y)
-    }
+#[inline]
+fn euclidean_dist(a: Point, b: Point) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
 }
 
-fn strict_segment_perp(p: Point, a: Point, b: Point) -> Option<f64> {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
+/// Precompute all pairwise Euclidean distances in O(n^2) indexed by vertex ID.
+pub fn build_distance_matrix(points: &[Point]) -> Vec<Vec<f64>> {
+    let n = points.len();
+    let mut mat = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = euclidean_dist(points[i], points[j]);
+            mat[i][j] = d;
+            mat[j][i] = d;
+        }
+    }
+    mat
+}
+
+/// Perpendicular distance from p to segment AB, returning None if the
+/// orthogonal projection falls outside [0, 1].
+#[inline]
+pub fn strict_segment_perp(p: Point, a: Point, b: Point) -> Option<f64> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
     let len_sq = dx * dx + dy * dy;
-    if len_sq == 0.0 {
-        return Some(p.dist(&a));
+
+    if len_sq <= EPS * EPS {
+        return Some(euclidean_dist(p, a));
     }
 
-    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len_sq;
+    let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len_sq;
     if !(0.0..=1.0).contains(&t) {
         return None;
     }
 
-    let proj_x = a.x + t * dx;
-    let proj_y = a.y + t * dy;
-    Some((p.x - proj_x).hypot(p.y - proj_y))
+    let proj = (a.0 + t * dx, a.1 + t * dy);
+    Some(euclidean_dist(p, proj))
 }
 
-fn convex_hull(points: &[Point]) -> Vec<Point> {
-    let mut pts = points.to_vec();
-    pts.sort_by(|a, b| {
-        a.x.partial_cmp(&b.x)
-            .unwrap()
-            .then_with(|| a.y.partial_cmp(&b.y).unwrap())
-    });
-    pts.dedup();
-
-    if pts.len() <= 2 {
-        return pts;
+/// Counter-clockwise convex hull indices via Monotone Chain.
+/// Breaks ties by vertex index to prevent coordinate-collision issues.
+pub fn convex_hull_indices(points: &[Point]) -> Vec<usize> {
+    let n = points.len();
+    if n <= 2 {
+        return (0..n).collect();
     }
 
-    let cross = |o: Point, a: Point, b: Point| -> f64 {
-        (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+    let mut indexed: Vec<usize> = (0..n).collect();
+    indexed.sort_by(|&i, &j| {
+        points[i]
+            .0
+            .total_cmp(&points[j].0)
+            .then_with(|| points[i].1.total_cmp(&points[j].1))
+            .then_with(|| i.cmp(&j))
+    });
+
+    let cross = |o: usize, a: usize, b: usize| -> f64 {
+        (points[a].0 - points[o].0) * (points[b].1 - points[o].1)
+            - (points[a].1 - points[o].1) * (points[b].0 - points[o].0)
     };
 
-    let mut lower = Vec::new();
-    for &p in &pts {
-        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+    let mut lower: Vec<usize> = Vec::with_capacity(n);
+    for &idx in &indexed {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], idx) <= 0.0 {
             lower.pop();
         }
-        lower.push(p);
+        lower.push(idx);
     }
 
-    let mut upper = Vec::new();
-    for &p in pts.iter().rev() {
-        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+    let mut upper: Vec<usize> = Vec::with_capacity(n);
+    for &idx in indexed.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], idx) <= 0.0 {
             upper.pop();
         }
-        upper.push(p);
+        upper.push(idx);
     }
 
     lower.pop();
     upper.pop();
     lower.extend(upper);
+
+    // Fallback for collinear point clouds with fewer than 3 hull vertices
+    if lower.len() < 3 {
+        let mut hull_set: HashSet<usize> = lower.iter().copied().collect();
+        for &idx in &indexed {
+            if hull_set.insert(idx) {
+                lower.push(idx);
+            }
+            if lower.len() == 3 {
+                break;
+            }
+        }
+    }
+
     lower
 }
 
-fn get_top_2_edges(edge_map: &HashMap<usize, f64>) -> (Option<usize>, Option<usize>) {
-    let mut min1 = f64::INFINITY;
-    let mut min2 = f64::INFINITY;
-    let mut id1 = None;
-    let mut id2 = None;
+#[inline]
+fn top_two_edges(edge_distances: &HashMap<usize, f64>) -> (Option<usize>, Option<usize>) {
+    let mut first_id = None;
+    let mut second_id = None;
+    let mut first_dist = f64::INFINITY;
+    let mut second_dist = f64::INFINITY;
 
-    for (&eid, &d) in edge_map {
-        if d < min1 {
-            min2 = min1;
-            id2 = id1;
-            min1 = d;
-            id1 = Some(eid);
-        } else if d < min2 {
-            min2 = d;
-            id2 = Some(eid);
+    for (&edge_id, &distance) in edge_distances {
+        if distance < first_dist {
+            second_id = first_id;
+            second_dist = first_dist;
+            first_id = Some(edge_id);
+            first_dist = distance;
+        } else if distance < second_dist {
+            second_id = Some(edge_id);
+            second_dist = distance;
         }
     }
-    (id1, id2)
+
+    (first_id, second_id)
 }
 
-fn recursive_insert(
-    active_edges: &mut HashMap<usize, (usize, usize)>,
-    remaining: Vec<usize>,
-    points: &[Point],
-    dist_mat: &[Vec<f64>],
-    perp_cache: &mut HashMap<usize, HashMap<usize, f64>>,
-    edge_counter: usize,
-) {
-    if remaining.is_empty() {
-        return;
-    }
-
-    let mut best_dot: Option<usize> = None;
-    let mut best_edge_id = 0;
-    let mut best_cost = f64::INFINITY;
-
-    for &p_idx in &remaining {
-        let dot_edges = &perp_cache[&p_idx];
-        if dot_edges.is_empty() {
-            continue;
-        }
-        let (id1, id2) = get_top_2_edges(dot_edges);
-        for eid_opt in [id1, id2] {
-            if let Some(eid) = eid_opt {
-                let (u, v) = active_edges[&eid];
-                let cost = dist_mat[p_idx][u] + dist_mat[p_idx][v] - dist_mat[u][v];
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_dot = Some(p_idx);
-                    best_edge_id = eid;
-                }
-            }
-        }
-    }
-
-    if best_dot.is_none() {
-        for &p_idx in &remaining {
-            for (&eid, &(u, v)) in active_edges.iter() {
-                let cost = dist_mat[p_idx][u] + dist_mat[p_idx][v] - dist_mat[u][v];
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_dot = Some(p_idx);
-                    best_edge_id = eid;
-                }
-            }
-        }
-    }
-
-    let win_idx = best_dot.unwrap();
-    let (u, v) = active_edges.remove(&best_edge_id).unwrap();
-    let id_up = edge_counter;
-    let id_pv = edge_counter + 1;
-    active_edges.insert(id_up, (u, win_idx));
-    active_edges.insert(id_pv, (win_idx, v));
-
-    perp_cache.remove(&win_idx);
-    let next_remaining: Vec<usize> = remaining.into_iter().filter(|&i| i != win_idx).collect();
-
-    let (pu, p_win, pv) = (points[u], points[win_idx], points[v]);
-    for &p_idx in &next_remaining {
-        let cache = perp_cache.get_mut(&p_idx).unwrap();
-        cache.remove(&best_edge_id);
-        let pt = points[p_idx];
-        if let Some(d1) = strict_segment_perp(pt, pu, p_win) {
-            cache.insert(id_up, d1);
-        }
-        if let Some(d2) = strict_segment_perp(pt, p_win, pv) {
-            cache.insert(id_pv, d2);
-        }
-    }
-
-    recursive_insert(
-        active_edges,
-        next_remaining,
-        points,
-        dist_mat,
-        perp_cache,
-        edge_counter + 2,
-    );
-}
-
-fn solve_isp_chi(points: &[Point]) -> (Vec<usize>, f64, f64, f64) {
+/// ISP-CHI Insertion with Global Min-Detour Selection across all remaining vertices.
+pub fn isp_chi_insertion(points: &[Point], dist: &[Vec<f64>], hull: &[usize]) -> Vec<usize> {
     let n = points.len();
-    let mut dist_mat = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let d = points[i].dist(&points[j]);
-            dist_mat[i][j] = d;
-            dist_mat[j][i] = d;
-        }
+    let hull_set: HashSet<usize> = hull.iter().copied().collect();
+    let mut remaining: Vec<usize> = (0..n).filter(|i| !hull_set.contains(i)).collect();
+
+    let mut edges: HashMap<usize, (usize, usize)> = HashMap::with_capacity(2 * n);
+    let m = hull.len();
+    for i in 0..m {
+        edges.insert(i, (hull[i], hull[(i + 1) % m]));
     }
+    let mut next_edge_id = m;
 
-    let hull_pts = convex_hull(points);
-    let hull: Vec<usize> = hull_pts
-        .iter()
-        .map(|hp| points.iter().position(|p| p == hp).unwrap())
-        .collect();
-
-    let inner: Vec<usize> = (0..n).filter(|i| !hull.contains(i)).collect();
-    let mut active_edges = HashMap::new();
-    let mut perp_cache: HashMap<usize, HashMap<usize, f64>> = HashMap::new();
-    for &i in &inner {
-        perp_cache.insert(i, HashMap::new());
-    }
-
-    let mut next_edge_id = 0;
-    for k in 0..hull.len() {
-        let u = hull[k];
-        let v = hull[(k + 1) % hull.len()];
-        active_edges.insert(next_edge_id, (u, v));
-        for &p_idx in &inner {
-            if let Some(d) = strict_segment_perp(points[p_idx], points[u], points[v]) {
-                perp_cache.get_mut(&p_idx).unwrap().insert(next_edge_id, d);
+    let mut edge_candidates: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n];
+    for (&edge_id, &(u, v)) in &edges {
+        let a = points[u];
+        let b = points[v];
+        for &p in &remaining {
+            if let Some(perp) = strict_segment_perp(points[p], a, b) {
+                edge_candidates[p].insert(edge_id, perp);
             }
         }
-        next_edge_id += 1;
     }
 
-    recursive_insert(
-        &mut active_edges,
-        inner,
-        points,
-        &dist_mat,
-        &mut perp_cache,
-        next_edge_id,
-    );
+    while !remaining.is_empty() {
+        let mut best_point: Option<usize> = None;
+        let mut best_rem_pos: usize = 0;
+        let mut best_edge_id: usize = 0;
+        let mut best_cost = f64::INFINITY;
 
-    let adj: HashMap<usize, usize> = active_edges.values().copied().collect();
-    let mut tour = vec![hull[0]];
-    let mut curr = adj[&hull[0]];
-    while curr != hull[0] {
+        for (rem_pos, &p) in remaining.iter().enumerate() {
+            let candidates = &edge_candidates[p];
+            let row_p = &dist[p];
+
+            if candidates.is_empty() {
+                for (&edge_id, &(u, v)) in &edges {
+                    let detour = row_p[u] + row_p[v] - dist[u][v];
+                    if detour < best_cost {
+                        best_cost = detour;
+                        best_point = Some(p);
+                        best_rem_pos = rem_pos;
+                        best_edge_id = edge_id;
+                    }
+                }
+            } else {
+                let (e1, e2) = top_two_edges(candidates);
+                for edge_opt in [e1, e2] {
+                    if let Some(edge_id) = edge_opt {
+                        let (u, v) = edges[&edge_id];
+                        let detour = row_p[u] + row_p[v] - dist[u][v];
+                        if detour < best_cost {
+                            best_cost = detour;
+                            best_point = Some(p);
+                            best_rem_pos = rem_pos;
+                            best_edge_id = edge_id;
+                        }
+                    }
+                }
+            }
+        }
+
+        let p_star = best_point.expect("No valid insertion candidate found");
+        let (u, v) = edges.remove(&best_edge_id).expect("Edge ID missing");
+
+        let upper_id = next_edge_id;
+        let lower_id = next_edge_id + 1;
+        next_edge_id += 2;
+
+        edges.insert(upper_id, (u, p_star));
+        edges.insert(lower_id, (p_star, v));
+
+        remaining.swap_remove(best_rem_pos);
+        edge_candidates[p_star].clear();
+
+        let p_u = points[u];
+        let p_best = points[p_star];
+        let p_v = points[v];
+
+        for &p in &remaining {
+            let cand = &mut edge_candidates[p];
+            cand.remove(&best_edge_id);
+
+            if let Some(perp_upper) = strict_segment_perp(points[p], p_u, p_best) {
+                cand.insert(upper_id, perp_upper);
+            }
+            if let Some(perp_lower) = strict_segment_perp(points[p], p_best, p_v) {
+                cand.insert(lower_id, perp_lower);
+            }
+        }
+    }
+
+    let mut successor = vec![0usize; n];
+    for &(u, v) in edges.values() {
+        successor[u] = v;
+    }
+
+    let start = hull[0];
+    let mut tour = Vec::with_capacity(n);
+    tour.push(start);
+    let mut curr = successor[start];
+    while curr != start {
         tour.push(curr);
-        curr = adj[&curr];
+        curr = successor[curr];
     }
 
-    let tour_len = |t: &[usize]| -> f64 {
-        (0..n).map(|i| dist_mat[t[i]][t[(i + 1) % n]]).sum()
-    };
+    tour
+}
 
-    let len_init = tour_len(&tour);
+#[inline]
+pub fn tour_length(tour: &[usize], dist: &[Vec<f64>]) -> f64 {
+    let n = tour.len();
+    (0..n)
+        .map(|i| dist[tour[i]][tour[(i + 1) % n]])
+        .sum()
+}
 
-    // 2-Opt
+pub fn build_neighbor_candidates(n: usize, dist: &[Vec<f64>], k: usize) -> Vec<Vec<usize>> {
+    let mut candidates = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut neighbors: Vec<usize> = (0..n).filter(|&j| j != i).collect();
+        neighbors.sort_by(|&a, &b| {
+            dist[i][a]
+                .total_cmp(&dist[i][b])
+                .then_with(|| a.cmp(&b))
+        });
+        neighbors.truncate(k);
+        candidates.push(neighbors);
+    }
+    candidates
+}
+
+/// Candidate-accelerated 2-Opt operating strictly on vertex indices.
+pub fn two_opt(
+    tour: &mut [usize],
+    dist: &[Vec<f64>],
+    neighbor_candidates: &[Vec<usize>],
+) -> usize {
+    let n = tour.len();
+    let mut swaps = 0;
     let mut improved = true;
+
+    let mut position = vec![0usize; n];
+    for (idx, &node) in tour.iter().enumerate() {
+        position[node] = idx;
+    }
+
     while improved {
         improved = false;
         for i in 0..(n - 1) {
-            for j in (i + 2)..n {
+            let a = tour[i];
+            let mut b = tour[(i + 1) % n];
+            let mut removed_ab = dist[a][b];
+
+            let mut js: Vec<usize> = neighbor_candidates[a]
+                .iter()
+                .filter_map(|&c| {
+                    let pos = position[c];
+                    if c != b && pos > i + 1 {
+                        Some(pos)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            js.sort_unstable();
+
+            for j in js {
                 if i == 0 && j == n - 1 {
                     continue;
                 }
-                let (a, b, c, d) = (tour[i], tour[i + 1], tour[j], tour[(j + 1) % n]);
-                if dist_mat[a][c] + dist_mat[b][d] < dist_mat[a][b] + dist_mat[c][d] - 1e-9 {
+                let c = tour[j];
+                let d = tour[(j + 1) % n];
+                let delta = dist[a][c] + dist[b][d] - removed_ab - dist[c][d];
+                if delta < -EPS {
                     tour[(i + 1)..=j].reverse();
+                    swaps += 1;
                     improved = true;
+                    for idx in (i + 1)..=j {
+                        position[tour[idx]] = idx;
+                    }
+                    b = tour[i + 1];
+                    removed_ab = dist[a][b];
                 }
             }
         }
     }
-    let len_2opt = tour_len(&tour);
 
-    // Sweep Or-Opt
-    improved = true;
-    while improved {
-        improved = false;
-        let mut i = 0;
-        while i < n {
-            let prev_idx = tour[(i + n - 1) % n];
-            let curr_idx = tour[i];
-            let next_idx = tour[(i + 1) % n];
-            let rem_gain =
-                dist_mat[curr_idx][prev_idx] + dist_mat[curr_idx][next_idx] - dist_mat[prev_idx][next_idx];
-
-            let mut best_delta = -1e-9;
-            let mut best_j = None;
-
-            for j in 0..n {
-                if j == i || (j + 1) % n == i {
-                    continue;
-                }
-                let (e1, e2) = (tour[j], tour[(j + 1) % n]);
-                let delta = (dist_mat[curr_idx][e1] + dist_mat[curr_idx][e2] - dist_mat[e1][e2]) - rem_gain;
-                if delta < best_delta {
-                    best_delta = delta;
-                    best_j = Some(j);
-                }
-            }
-
-            if let Some(bj) = best_j {
-                let pt = tour.remove(i);
-                let ins = if bj < i { bj } else { bj - 1 };
-                tour.insert(ins + 1, pt);
-                improved = true;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    let len_final = tour_len(&tour);
-
-    (tour, len_init, len_2opt, len_final)
+    swaps
 }
 
-fn generate_random_points(count: usize, mut seed: u64) -> Vec<Point> {
-    (0..count)
-        .map(|_| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let x = ((seed >> 33) as f64 / (u32::MAX as f64)) * 100.0;
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let y = ((seed >> 33) as f64 / (u32::MAX as f64)) * 100.0;
-            Point::new(x, y)
-        })
-        .collect()
+/// Full Or-Opt relocating chains of length k in {1, 2, 3} with forward and reversed orientations.
+pub fn full_or_opt(
+    tour: &mut Vec<usize>,
+    dist: &[Vec<f64>],
+    neighbor_candidates: &[Vec<usize>],
+    max_segment_len: usize,
+) -> usize {
+    let n = tour.len();
+    if n < 4 {
+        return 0;
+    }
+
+    let mut relocations = 0;
+    let mut improved = true;
+
+    let mut position = vec![0usize; n];
+    for (idx, &node) in tour.iter().enumerate() {
+        position[node] = idx;
+    }
+
+    let max_k = max_segment_len.min(n - 2);
+    let mut in_segment = vec![false; n];
+
+    while improved {
+        improved = false;
+
+        for seg_len in 1..=max_k {
+            let mut i = 0;
+            while i < n {
+                in_segment.fill(false);
+                let mut seg_nodes = Vec::with_capacity(seg_len);
+                for offset in 0..seg_len {
+                    let idx = (i + offset) % n;
+                    in_segment[idx] = true;
+                    seg_nodes.push(tour[idx]);
+                }
+
+                let prev_idx = (i + n - 1) % n;
+                let next_idx = (i + seg_len) % n;
+                let prev_node = tour[prev_idx];
+                let next_node = tour[next_idx];
+
+                let first_node = seg_nodes[0];
+                let last_node = seg_nodes[seg_len - 1];
+
+                let removal_gain = dist[prev_node][first_node]
+                    + dist[last_node][next_node]
+                    - dist[prev_node][next_node];
+
+                let mut best_delta = -EPS;
+                let mut best_target_after: Option<usize> = None;
+                let mut best_reverse = false;
+
+                let mut seen_targets = HashSet::new();
+                for &endpoint in &[first_node, last_node] {
+                    for &nbr in &neighbor_candidates[endpoint] {
+                        let nbr_pos = position[nbr];
+                        if !in_segment[nbr_pos] && nbr_pos != prev_idx && seen_targets.insert(nbr) {
+                            let b = tour[(nbr_pos + 1) % n];
+                            let removed_ab = dist[nbr][b];
+
+                            // Forward orientation: nbr -> first_node ... last_node -> b
+                            let ins_fwd = dist[nbr][first_node] + dist[last_node][b] - removed_ab;
+                            let delta_fwd = ins_fwd - removal_gain;
+                            if delta_fwd < best_delta {
+                                best_delta = delta_fwd;
+                                best_target_after = Some(nbr);
+                                best_reverse = false;
+                            }
+
+                            // Reversed orientation (for seg_len >= 2): nbr -> last_node ... first_node -> b
+                            if seg_len >= 2 {
+                                let ins_rev =
+                                    dist[nbr][last_node] + dist[first_node][b] - removed_ab;
+                                let delta_rev = ins_rev - removal_gain;
+                                if delta_rev < best_delta {
+                                    best_delta = delta_rev;
+                                    best_target_after = Some(nbr);
+                                    best_reverse = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(target_node) = best_target_after {
+                    let mut remaining_tour = Vec::with_capacity(n);
+                    for (idx, &node) in tour.iter().enumerate() {
+                        if !in_segment[idx] {
+                            remaining_tour.push(node);
+                        }
+                    }
+
+                    let insert_pos = remaining_tour
+                        .iter()
+                        .position(|&x| x == target_node)
+                        .expect("Target node missing")
+                        + 1;
+
+                    if best_reverse {
+                        seg_nodes.reverse();
+                    }
+
+                    remaining_tour.splice(insert_pos..insert_pos, seg_nodes);
+                    *tour = remaining_tour;
+
+                    for (idx, &node) in tour.iter().enumerate() {
+                        position[node] = idx;
+                    }
+
+                    relocations += 1;
+                    improved = True;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    relocations
+}
+
+pub fn validate_input(points: &[Point], allow_duplicates: bool) -> Result<(), String> {
+    if points.len() < 3 {
+        return Err("ISP-CHI requires at least three points.".into());
+    }
+    for (idx, &(x, y)) in points.iter().enumerate() {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!("Point {} contains a non-finite coordinate.", idx));
+        }
+    }
+    if !allow_duplicates {
+        for i in 0..points.len() {
+            for j in (i + 1)..points.len() {
+                if points[i] == points[j] {
+                    return Err("Duplicate coordinates detected while allow_duplicates=false.".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn solve_isp_chi(points: &[Point], allow_duplicates: bool) -> Result<IspChiResult, String> {
+    let start_time = Instant::now();
+    validate_input(points, allow_duplicates)?;
+
+    let n = points.len();
+    let dist = build_distance_matrix(points);
+    let hull = convex_hull_indices(points);
+    let mut tour = isp_chi_insertion(points, &dist, &hull);
+
+    let t_init = Instant::now();
+    let len_init = tour_length(&tour, &dist);
+
+    let candidates = build_neighbor_candidates(n, &dist, 15.min(n - 1));
+
+    let swaps = two_opt(&mut tour, &dist, &candidates);
+    let t_2opt = Instant::now();
+    let len_2opt = tour_length(&tour, &dist);
+
+    let relocations = full_or_opt(&mut tour, &dist, &candidates, 3);
+    let t_final = Instant::now();
+    let len_final = tour_length(&tour, &dist);
+
+    let mut visited = vec![false; n];
+    for &v in &tour {
+        if v >= n || visited[v] {
+            return Err("Tour is not a valid permutation of 0..n-1.".into());
+        }
+        visited[v] = true;
+    }
+    if len_2opt > len_init + TOL || len_final > len_2opt + TOL {
+        return Err("Local search increased tour length beyond numerical tolerance.".into());
+    }
+
+    let mut route = Vec::with_capacity(n + 1);
+    for &idx in &tour {
+        route.push(points[idx]);
+    }
+    route.push(points[tour[0]]);
+
+    Ok(IspChiResult {
+        route,
+        tour,
+        len_init,
+        len_2opt,
+        len_final,
+        time_init_ms: (t_init - start_time).as_secs_f64() * 1000.0,
+        time_2opt_ms: (t_2opt - t_init).as_secs_f64() * 1000.0,
+        time_oropt_ms: (t_final - t_2opt).as_secs_f64() * 1000.0,
+        swaps,
+        relocations,
+    })
 }
 
 fn main() {
-    let pts = generate_random_points(300, 42);
-    let t0 = Instant::now();
-    let (_tour, len_init, len_2opt, len_final) = solve_isp_chi(&pts);
-    let elapsed = t0.elapsed();
+    // Simple deterministic LCG for standalone execution without external crates
+    let mut seed: u64 = 42;
+    let mut next_f64 = || -> f64 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 11) as f64) / ((1u64 << 53) as f64) * 100.0
+    };
 
-    println!("1. ISP-CHI Initial: {:.2}", len_init);
-    println!("2. After 2-Opt:     {:.2}", len_2opt);
-    println!("3. After Or-Opt:    {:.2} (Total time: {:?})", len_final, elapsed);
+    let mut points: Vec<Point> = (0..300).map(|_| (next_f64(), next_f64())).collect();
+    // Inject duplicate coordinate to verify collision-free execution
+    points.push(points[0]);
+
+    let res = solve_isp_chi(&points, true).expect("ISP-CHI solver failed");
+    println!(
+        "1. ISP-CHI Initial: {:.2} ({:.2} ms)",
+        res.len_init, res.time_init_ms
+    );
+    println!(
+        "2. After 2-Opt:     {:.2} ({:.2} ms, {} swaps)",
+        res.len_2opt, res.time_2opt_ms, res.swaps
+    );
+    println!(
+        "3. After Or-Opt:    {:.2} ({:.2} ms, {} relocations)",
+        res.len_final, res.time_oropt_ms, res.relocations
+    );
 }
